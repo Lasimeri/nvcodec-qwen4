@@ -63,6 +63,7 @@ int qwen4_prefill_batch(Qwen4Engine *q4, const int32_t *token_ids, int n_tokens,
 
 void qwen4_reset_stats(Qwen4Engine *q4);
 void qwen4_get_stats(const Qwen4Engine *q4, NvCodecStats *out);
+void qwen4_get_stats_fast(const Qwen4Engine *q4, NvCodecStats *out);
 int32_t qwen4_vocab_size(void);
 
 #ifdef __cplusplus

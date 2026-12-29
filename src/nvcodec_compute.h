@@ -62,6 +62,7 @@ void nvcodec_update_config(NvCodecEngine *eng, const NvCodecConfig *cfg);
 void nvcodec_get_config(const NvCodecEngine *eng, NvCodecConfig *out);
 void nvcodec_reset_stats(NvCodecEngine *eng);
 void nvcodec_get_stats(const NvCodecEngine *eng, NvCodecStats *out);
+void nvcodec_get_stats_fast(const NvCodecEngine *eng, NvCodecStats *out);
 
 /* Single EXL3-MCG GEMV: y[N] = ((x[K] * suh -> H128) @ T[K, N]) -> H128 * svh */
 void nvcodec_exl3_gemv(NvCodecEngine *eng,

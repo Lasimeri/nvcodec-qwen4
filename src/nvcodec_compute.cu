@@ -1175,7 +1175,7 @@ static void *dec_worker_thread(void *arg) {
         pthread_mutex_lock(&eng->dec_mu);
         eng->dec_job.active = 0;
         eng->dec_job.done = 1;
-        pthread_cond_signal(&eng->dec_cv_done);
+        pthread_cond_broadcast(&eng->dec_cv_done);
     }
     pthread_mutex_unlock(&eng->dec_mu);
     return NULL;
@@ -1658,6 +1658,12 @@ void nvcodec_get_stats(const NvCodecEngine *eng, NvCodecStats *out) {
     uint32_t errs = 0;
     cudaMemcpy(&errs, eng->d_mv_err_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost);
     out->mv_lock_errors = errs;
+    ((NvCodecEngine *)eng)->stats.mv_lock_errors = errs;
+}
+
+void nvcodec_get_stats_fast(const NvCodecEngine *eng, NvCodecStats *out) {
+    /* Lock-free, zero-CUDA snapshot safe for concurrent HTTP /api/telemetry threads */
+    *out = eng->stats;
 }
 
 /* ============================================================================
@@ -2065,6 +2071,11 @@ void nvcodec_gemv_fused_ex(NvCodecEngine *eng,
                            const NvCodecGemvOp *ops, int n_ops,
                            const NvCodecGemvOp *next_ops, int n_next) {
     if (n_ops <= 0) return;
+    if (eng->cu_ctx && eng->cuCtxSetCurrent) {
+        CUcontext cur_c = NULL;
+        eng->cuCtxGetCurrent(&cur_c);
+        if (cur_c != eng->cu_ctx) eng->cuCtxSetCurrent(eng->cu_ctx);
+    }
 
     if (!eng->cfg.use_nvcodec) {
         for (int i = 0; i < n_ops; i++) {
@@ -2252,6 +2263,11 @@ static void nvcodec_gemm_batch_core(NvCodecEngine *eng,
                                     float *d_Y, int y_stride,
                                     int T, int is_dense) {
     if (T <= 0) return;
+    if (eng->cu_ctx && eng->cuCtxSetCurrent) {
+        CUcontext cur_c = NULL;
+        eng->cuCtxGetCurrent(&cur_c);
+        if (cur_c != eng->cu_ctx) eng->cuCtxSetCurrent(eng->cu_ctx);
+    }
     if (T == 1) {
         if (d_trellis) nvcodec_exl3_gemv(eng, d_trellis, d_suh, d_svh, K, N, bits, d_X, d_Y, is_dense);
         else           nvcodec_bf16_gemv(eng, d_bf16, K, N, d_X, d_Y, is_dense);
@@ -2431,6 +2447,11 @@ void nvcodec_nvdec_weighted_combine(NvCodecEngine *eng,
                                     const float *h_wa, const float *h_wb,
                                     int n_streams, int D,
                                     float *d_out) {
+    if (eng->cu_ctx && eng->cuCtxSetCurrent) {
+        CUcontext cur_c = NULL;
+        eng->cuCtxGetCurrent(&cur_c);
+        if (cur_c != eng->cu_ctx) eng->cuCtxSetCurrent(eng->cu_ctx);
+    }
     if (!eng->cfg.use_nvdec_bipred || n_streams > BP_MBH || 3 * D > BP_W * 16) {
         if (n_streams <= 4) {
             float wa[4] = {0}, wb[4] = {0};

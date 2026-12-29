@@ -391,9 +391,9 @@ static void on_layer_progress(int step_idx, int total_steps, const char *stage, 
     pthread_mutex_unlock(&S->telem_mu);
 
     if (!pc->emit_sse) return;
-    /* Emit SSE progress every layer when running nvcodec, or only at end when ref-cuda */
+    /* Lock-free snapshot safe while cross-call lookahead NVDEC prefetch is in flight */
     NvCodecStats st;
-    qwen4_get_stats(S->q4, &st);
+    qwen4_get_stats_fast(S->q4, &st);
     double fps = (st.time_nvenc_me_sec > 0.0) ? ((double)st.nvenc_me_frames / st.time_nvenc_me_sec) : 0.0;
     char msg[512];
     snprintf(msg, sizeof(msg),
@@ -422,7 +422,7 @@ static void handle_telemetry(ServerState *S, int fd) {
     pthread_mutex_unlock(&S->telem_mu);
 
     NvCodecStats st;
-    qwen4_get_stats(S->q4, &st);
+    qwen4_get_stats_fast(S->q4, &st);
     double fps = (st.time_nvenc_me_sec > 0.0) ? ((double)st.nvenc_me_frames / st.time_nvenc_me_sec) : 0.0;
 
     char buf[2048];
@@ -647,7 +647,7 @@ static void handle_chat_sse(ServerState *S, int fd, const char *body, int openai
 
         if (!openai_mode) {
             NvCodecStats st;
-            qwen4_get_stats(S->q4, &st);
+            qwen4_get_stats_fast(S->q4, &st);
             char ev_buf[2048];
             snprintf(ev_buf, sizeof(ev_buf),
                 "{\"id\":%d,\"text\":\"%s\",\"tok_idx\":%d,\"step_sec\":%.3f,\"pos\":%d,\"mv_errs\":%llu}",
