@@ -250,11 +250,77 @@ int main(int argc, char **argv) {
            sb.time_h264_bipred_sec * 1e3,
            (sb.time_h264_bipred_sec * 1e3) / (double)sb.nvdec_h264_bipred_frames);
 
-    /* 5. Causal sabotage proof on BOTH NVENC and NVDEC */
+    /* 4b. Test Fused 4-Op MoE Pack + Batched T=4 Prefill GEMM */
+    printf("\n=== FUSED MULTI-OP & BATCHED T=4 PREFILL TEST (experts.0..1 gate+up) ===\n");
+    {
+        const char *fnames[4] = {
+            "model.language_model.layers.39.mlp.experts.0.gate_proj",
+            "model.language_model.layers.39.mlp.experts.0.up_proj",
+            "model.language_model.layers.39.mlp.experts.1.gate_proj",
+            "model.language_model.layers.39.mlp.experts.1.up_proj"
+        };
+        uint32_t *d_tr[4]; uint16_t *d_su[4], *d_sv[4];
+        float *d_x = NULL, *d_y[4], *d_X4 = NULL, *d_Y4 = NULL;
+        int K = 2048, N = 512, bits = 4;
+        cudaMalloc(&d_x, (size_t)K * sizeof(float));
+        cudaMalloc(&d_X4, 4ULL * K * sizeof(float));
+        cudaMalloc(&d_Y4, 4ULL * N * sizeof(float));
+        float *h_X4 = (float *)malloc(4ULL * K * sizeof(float));
+        uint32_t frng = 0x55551234u;
+        for (int i = 0; i < 4 * K; i++) { frng ^= frng << 13; frng ^= frng >> 17; frng ^= frng << 5; h_X4[i] = ((float)(int32_t)frng / 2147483648.0f); }
+        cudaMemcpy(d_x, h_X4, (size_t)K * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_X4, h_X4, 4ULL * K * sizeof(float), cudaMemcpyHostToDevice);
+
+        NvCodecGemvOp ops[4];
+        float *h_ref_f = (float *)malloc(4ULL * N * sizeof(float));
+        float *h_got_f = (float *)malloc(4ULL * N * sizeof(float));
+        for (int m = 0; m < 4; m++) {
+            char nt[256], nu[256], nv[256];
+            snprintf(nt, sizeof(nt), "%s.trellis", fnames[m]);
+            snprintf(nu, sizeof(nu), "%s.suh", fnames[m]);
+            snprintf(nv, sizeof(nv), "%s.svh", fnames[m]);
+            const StTensor *tt = st_find(&stm, nt), *tu = st_find(&stm, nu), *tv = st_find(&stm, nv);
+            cudaMalloc(&d_tr[m], tt->nbytes); cudaMalloc(&d_su[m], tu->nbytes); cudaMalloc(&d_sv[m], tv->nbytes);
+            cudaMalloc(&d_y[m], (size_t)N * sizeof(float));
+            cudaMemcpy(d_tr[m], st_data(&stm, tt), tt->nbytes, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_su[m], st_data(&stm, tu), tu->nbytes, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_sv[m], st_data(&stm, tv), tv->nbytes, cudaMemcpyHostToDevice);
+            nvcodec_exl3_gemv_ref_cuda(eng, d_tr[m], d_su[m], d_sv[m], K, N, bits, d_x, d_y[m]);
+            cudaMemcpy(h_ref_f + m * N, d_y[m], (size_t)N * sizeof(float), cudaMemcpyDeviceToHost);
+            ops[m].d_trellis = d_tr[m]; ops[m].d_suh = d_su[m]; ops[m].d_svh = d_sv[m]; ops[m].d_bf16 = NULL;
+            ops[m].d_x = d_x; ops[m].d_y = d_y[m]; ops[m].K = K; ops[m].N = N; ops[m].bits = bits; ops[m].is_dense = 0;
+        }
+        nvcodec_reset_stats(eng);
+        nvcodec_gemv_fused(eng, ops, 4);
+        for (int m = 0; m < 4; m++) cudaMemcpy(h_got_f + m * N, d_y[m], (size_t)N * sizeof(float), cudaMemcpyDeviceToHost);
+        NvCodecStats sf; nvcodec_get_stats(eng, &sf);
+        compare_vecs("FUSED_4OP_MOE vs CUDA_REF", h_ref_f, h_got_f, 4 * N);
+        printf("  fused_stats: me_frames=%llu hevc_dec=%llu mv_errs=%llu me_ms=%.2f\n",
+               (unsigned long long)sf.nvenc_me_frames, (unsigned long long)sf.nvdec_hevc_frames,
+               (unsigned long long)sf.mv_lock_errors, sf.time_nvenc_me_sec * 1e3);
+
+        /* Batched T=4 prefill test on experts.0.gate_proj */
+        for (int t = 0; t < 4; t++) {
+            nvcodec_exl3_gemv_ref_cuda(eng, d_tr[0], d_su[0], d_sv[0], K, N, bits, d_X4 + t * K, d_Y4 + t * N);
+        }
+        cudaMemcpy(h_ref_f, d_Y4, 4ULL * N * sizeof(float), cudaMemcpyDeviceToHost);
+        nvcodec_reset_stats(eng);
+        nvcodec_exl3_gemm_batch(eng, d_tr[0], d_su[0], d_sv[0], K, N, bits, d_X4, K, d_Y4, N, 4, 0);
+        cudaMemcpy(h_got_f, d_Y4, 4ULL * N * sizeof(float), cudaMemcpyDeviceToHost);
+        NvCodecStats sb4; nvcodec_get_stats(eng, &sb4);
+        compare_vecs("BATCH_T4_PREFILL vs CUDA_REF", h_ref_f, h_got_f, 4 * N);
+        printf("  batch4_stats: me_frames=%llu hevc_dec=%llu cache_hits=%llu mv_errs=%llu me_ms=%.2f dec_ms=%.2f\n",
+               (unsigned long long)sb4.nvenc_me_frames, (unsigned long long)sb4.nvdec_hevc_frames,
+               (unsigned long long)sb4.hevc_cache_hits, (unsigned long long)sb4.mv_lock_errors,
+               sb4.time_nvenc_me_sec * 1e3, sb4.time_hevc_dec_sec * 1e3);
+
+        for (int m = 0; m < 4; m++) { cudaFree(d_tr[m]); cudaFree(d_su[m]); cudaFree(d_sv[m]); cudaFree(d_y[m]); }
+        cudaFree(d_x); cudaFree(d_X4); cudaFree(d_Y4);
+        free(h_X4); free(h_ref_f); free(h_got_f);
+    }
+
+    /* 5. Causal sabotage proof on BOTH NVENC and NVDEC (reuse single engine via nvcodec_update_config!) */
     printf("\n=== CAUSAL SABOTAGE VERIFICATION ===\n");
-    NvCodecConfig scfg = cfg;
-    scfg.sabotage_nvenc = 1;
-    NvCodecEngine *eng_se = nvcodec_create(&scfg);
     {
         char n_tr[256], n_su[256], n_sv[256];
         snprintf(n_tr, sizeof(n_tr), "%s.trellis", t4_prefix);
@@ -273,31 +339,33 @@ int main(int argc, char **argv) {
         float *hsab = (float *)malloc((size_t)N * sizeof(float));
         for (int k = 0; k < K; k++) hx[k] = sinf((float)k * 0.13f);
         cudaMemcpy(d_x, hx, (size_t)K * sizeof(float), cudaMemcpyHostToDevice);
-        nvcodec_exl3_gemv_ref_cuda(eng_se, d_tr, d_su, d_sv, K, N, bits, d_x, d_y);
+        nvcodec_exl3_gemv_ref_cuda(eng, d_tr, d_su, d_sv, K, N, bits, d_x, d_y);
         cudaMemcpy(href, d_y, (size_t)N * sizeof(float), cudaMemcpyDeviceToHost);
-        nvcodec_exl3_gemv(eng_se, d_tr, d_su, d_sv, K, N, bits, d_x, d_y, 0);
+
+        NvCodecConfig scfg = cfg;
+        scfg.sabotage_nvenc = 1;
+        nvcodec_update_config(eng, &scfg);
+        nvcodec_exl3_gemv(eng, d_tr, d_su, d_sv, K, N, bits, d_x, d_y, 0);
         cudaMemcpy(hsab, d_y, (size_t)N * sizeof(float), cudaMemcpyDeviceToHost);
         compare_vecs("SABOTAGE_NVENC_GEMV", href, hsab, N);
 
         NvCodecConfig sdcfg = cfg;
         sdcfg.sabotage_nvdec = 1;
-        NvCodecEngine *eng_sd = nvcodec_create(&sdcfg);
-        nvcodec_exl3_gemv(eng_sd, d_tr, d_su, d_sv, K, N, bits, d_x, d_y, 0);
+        nvcodec_update_config(eng, &sdcfg);
+        nvcodec_exl3_gemv(eng, d_tr, d_su, d_sv, K, N, bits, d_x, d_y, 0);
         cudaMemcpy(hsab, d_y, (size_t)N * sizeof(float), cudaMemcpyDeviceToHost);
         compare_vecs("SABOTAGE_NVDEC_HEVC_GEMV", href, hsab, N);
 
         float wa[4] = {1.0f, 1.0f, 1.0f, 1.0f}, wb[4] = {0.8f, 1.2f, -0.5f, 0.4f};
-        nvcodec_nvdec_weighted_combine(eng_sd, d_a, D, d_b, 0, wa, wb, NS, D, d_o);
+        nvcodec_nvdec_weighted_combine(eng, d_a, D, d_b, 0, wa, wb, NS, D, d_o);
         cudaMemcpy(h_got, d_o, (size_t)NS * D * sizeof(float), cudaMemcpyDeviceToHost);
         for (int s = 0; s < NS; s++)
             for (int i = 0; i < D; i++)
                 h_ref[s * D + i] = wa[s] * h_a[s * D + i] + wb[s] * h_b[i];
         compare_vecs("SABOTAGE_NVDEC_H264_BIPRED", h_ref, h_got, NS * D);
-        nvcodec_destroy(eng_sd);
         cudaFree(d_tr); cudaFree(d_su); cudaFree(d_sv); cudaFree(d_x); cudaFree(d_y);
         free(hx); free(href); free(hsab);
     }
-    nvcodec_destroy(eng_se);
     cudaFree(d_a); cudaFree(d_b); cudaFree(d_o);
     free(h_a); free(h_b); free(h_ref); free(h_got);
     nvcodec_destroy(eng);

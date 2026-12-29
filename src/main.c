@@ -25,12 +25,14 @@ static void usage(const char *prog) {
         "  --max-tokens <N>         Number of tokens to generate (default 16)\n"
         "  --mode nvcodec|ref-cuda  Decode compute engine (default nvcodec)\n"
         "  --prefill-mode <m>       Prefill compute engine: nvcodec|ref-cuda (default matches --mode)\n"
-        "  --hevc-transport 0|1     1080p NVENC HEVC Lossless -> 1080p NVDEC HEVC weights (default 1)\n"
-        "  --nvdec-bipred 0|1       1080p H.264 NVDEC weighted bipred combines (default 1)\n"
-        "  --wplanes-dense 1|2      Weight planes for 8bpw dense spine (default 2)\n"
+        "  --hevc-transport 0|1     4K flat-pilot HEVC Lossless NVENC->NVDEC weights (default 1)\n"
+        "  --nvdec-bipred 0|1       512x64 H.264 NVDEC weighted bipred combines (default 1)\n"
+        "  --wplanes-dense 1|2      Weight planes for 8bpw dense spine (default 1)\n"
         "  --wplanes-moe 1|2        Weight planes for 4bpw MoE experts (default 1)\n"
-        "  --act-bits-dense <B>     Activation bit-planes for dense spine (default 8)\n"
-        "  --act-bits-moe <B>       Activation bit-planes for MoE experts (default 6)\n"
+        "  --act-bits-dense <B>     Activation bit-planes for dense spine (default 6)\n"
+        "  --act-bits-moe <B>       Activation bit-planes for MoE experts (default 5)\n"
+        "  --moe-wrange <R>         Max |what| cap for 4bpw MoE (48=native entropy, 104=full, default 48)\n"
+        "  --async-overlap 0|1      2-thread concurrent NVDEC-under-NVENC overlap (default 1)\n"
         "  --gpu-moe-layers <N>     MoE layers in VRAM (-1 = auto, default -1)\n"
         "  --hevc-cache-gb <N>      Host RAM cap in GiB for 1080p HEVC weight atlas (default 12)\n"
         "  --serve <port>           Launch embedded HTTP/SSE web chat UI & API on <port>\n"
@@ -63,10 +65,12 @@ int main(int argc, char **argv) {
     cfg.nvc.use_nvcodec        = 1;
     cfg.nvc.use_hevc_transport = 1;
     cfg.nvc.use_nvdec_bipred   = 1;
-    cfg.nvc.act_bits_moe       = 6;
-    cfg.nvc.act_bits_dense     = 8;
+    cfg.nvc.act_bits_moe       = 5;
+    cfg.nvc.act_bits_dense     = 6;
     cfg.nvc.weight_planes_moe  = 1;
-    cfg.nvc.weight_planes_dense= 2;
+    cfg.nvc.weight_planes_dense= 1;
+    cfg.nvc.moe_wrange         = 48;
+    cfg.nvc.async_overlap      = 1;
     cfg.nvc.hevc_cache_max_bytes = 12ULL * 1024 * 1024 * 1024;
 
     for (int i = 1; i < argc; i++) {
@@ -84,6 +88,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--wplanes-moe") && i + 1 < argc)    cfg.nvc.weight_planes_moe = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--act-bits-dense") && i + 1 < argc) cfg.nvc.act_bits_dense = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--act-bits-moe") && i + 1 < argc)   cfg.nvc.act_bits_moe = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--moe-wrange") && i + 1 < argc)     cfg.nvc.moe_wrange = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--async-overlap") && i + 1 < argc)  cfg.nvc.async_overlap = atoi(argv[++i]) ? 1 : -1;
         else if (!strcmp(argv[i], "--gpu-moe-layers") && i + 1 < argc) cfg.gpu_moe_layers = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--hevc-cache-gb") && i + 1 < argc)  cfg.nvc.hevc_cache_max_bytes = (size_t)atoll(argv[++i]) * 1024ULL * 1024ULL * 1024ULL;
         else if (!strcmp(argv[i], "--serve") && i + 1 < argc)          serve_port = atoi(argv[++i]);
@@ -169,13 +175,13 @@ int main(int argc, char **argv) {
 
     float *h_logits = dump_path ? (float *)malloc((size_t)qwen4_vocab_size() * sizeof(float)) : NULL;
 
-    /* 3. Prefill prompt tokens [0 .. n_prompt - 2] (no lm_head needed!) */
+    /* 3. Batched prefill for prompt tokens [0 .. n_prompt - 2] (no lm_head needed!) */
     double t_pf0 = now_s();
-    for (int i = 0; i < n_prompt - 1; i++) {
-        qwen4_forward_token(q4, prompt_ids[i], i, 0, NULL);
+    if (n_prompt > 1) {
+        qwen4_prefill_batch(q4, prompt_ids, n_prompt - 1, 0);
     }
     double t_pf1 = now_s();
-    fprintf(stderr, "[nvcodec-qwen4] Prefill %d tokens done in %.3fs (%.2f tok/s)\n",
+    fprintf(stderr, "[nvcodec-qwen4] Prefill %d tokens done in %.3fs (%.4f tok/s)\n",
             n_prompt - 1, t_pf1 - t_pf0, (n_prompt > 1) ? ((n_prompt - 1) / (t_pf1 - t_pf0)) : 0.0);
 
     /* Switch to decode mode (1080p NVENC + 1080p NVDEC) for final prompt token + all generated tokens! */
@@ -229,15 +235,16 @@ int main(int argc, char **argv) {
     qwen4_get_stats(q4, &st);
     fprintf(stderr,
         "[nvcodec-qwen4] STATS: gen_tokens=%d decode_sec=%.3f (%.4f tok/s)\n"
-        "  NVENC_ME_1080p:     frames=%llu macs=%llu time=%.3fs (%.1f FPS) mv_lock_errs=%llu\n"
-        "  NVENC_HEVC_1080p:   frames=%llu time=%.3fs\n"
-        "  NVDEC_HEVC_1080p:   frames=%llu cache_hits=%llu cache_MB=%.1f time=%.3fs\n"
+        "  NVENC_ME_4K:        frames=%llu mbs=%llu macs=%llu time=%.3fs (%.2f GMAC/s) mv_lock_errs=%llu\n"
+        "  NVENC_HEVC_4K:      frames=%llu time=%.3fs\n"
+        "  NVDEC_HEVC_4K:      frames=%llu cache_hits=%llu cache_MB=%.1f time=%.3fs\n"
         "  NVDEC_H264_BIPRED:  frames=%llu time=%.3fs total_nvdec_ops=%llu\n",
         generated, t_dec1 - t_dec0, generated / (t_dec1 - t_dec0),
         (unsigned long long)st.nvenc_me_frames,
+        (unsigned long long)st.nvenc_me_mbs,
         (unsigned long long)st.total_macs_nvenc,
         st.time_nvenc_me_sec,
-        (st.time_nvenc_me_sec > 0.0) ? ((double)st.nvenc_me_frames / st.time_nvenc_me_sec) : 0.0,
+        (st.time_nvenc_me_sec > 0.0) ? ((double)st.nvenc_me_mbs * 224.0 / (st.time_nvenc_me_sec * 1e9)) : 0.0,
         (unsigned long long)st.mv_lock_errors,
         (unsigned long long)st.nvenc_hevc_frames, st.time_hevc_enc_sec,
         (unsigned long long)st.nvdec_hevc_frames,

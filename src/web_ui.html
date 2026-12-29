@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NVCodec-Qwen4 | 1080p NVENC + NVDEC Inference Console</title>
+<title>NVCodec-Qwen4 | 4K Async NVENC + NVDEC Inference Console</title>
 <style>
 :root {
   --bg: #0a0d12;
@@ -171,7 +171,7 @@ button.send:disabled { opacity: 0.45; cursor: not-allowed; }
       <div class="logo">NVCODEC-QWEN4</div>
       <div class="title-meta">
         <span class="mname">Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB (40L | 4bpw MoE / 8bpw Dense)</span>
-        <span class="msub" id="hdrSub">RTX 3090 Ti | Standalone C/CUDA + 1080p NVENC MEOnly + 1080p NVDEC HEVC/H.264</span>
+        <span class="msub" id="hdrSub">RTX 3090 Ti | Standalone C/CUDA + 4K Multi-Tier Async NVENC MEOnly + HEVC NVDEC + 512x64 Bipred</span>
       </div>
     </div>
     <div class="hdr-right">
@@ -184,11 +184,11 @@ button.send:disabled { opacity: 0.45; cursor: not-allowed; }
     <div class="card">
       <h3><span>RTX 3090 Ti Silicon (Live)</span><span id="gpuTemp">-- C</span></h3>
       <div class="bar-row">
-        <div class="bar-lbl"><span style="color:var(--enc)">1080p NVENC (enc)</span><span id="vEnc">0%</span></div>
+        <div class="bar-lbl"><span style="color:var(--enc)">4K NVENC (enc)</span><span id="vEnc">0%</span></div>
         <div class="bar-track"><div class="bar-fill fill-enc" id="bEnc"></div></div>
       </div>
       <div class="bar-row">
-        <div class="bar-lbl"><span style="color:var(--dec)">1080p NVDEC (dec)</span><span id="vDec">0%</span></div>
+        <div class="bar-lbl"><span style="color:var(--dec)">4K NVDEC (dec)</span><span id="vDec">0%</span></div>
         <div class="bar-track"><div class="bar-fill fill-dec" id="bDec"></div></div>
       </div>
       <div class="bar-row">
@@ -202,7 +202,7 @@ button.send:disabled { opacity: 0.45; cursor: not-allowed; }
     </div>
 
     <div class="card">
-      <h3><span>1080p Codec Counters</span><span id="gpuPwr">-- W</span></h3>
+      <h3><span>4K Codec Counters</span><span id="gpuPwr">-- W</span></h3>
       <div class="stat-grid">
         <div class="stat-box"><div class="k">NVENC ME Frames</div><div class="v enc" id="cMeFrames">0</div></div>
         <div class="stat-box"><div class="k">NVENC ME FPS</div><div class="v enc" id="cMeFps">0.0</div></div>
@@ -220,7 +220,7 @@ button.send:disabled { opacity: 0.45; cursor: not-allowed; }
       <div class="ctrl-row">
         <label for="decodeMode">Decode Engine</label>
         <select id="decodeMode">
-          <option value="nvcodec" selected>1080p NVENC+NVDEC</option>
+          <option value="nvcodec" selected>4K Async NVENC+NVDEC</option>
           <option value="ref-cuda">CUDA FP32 Oracle</option>
         </select>
       </div>
@@ -228,29 +228,29 @@ button.send:disabled { opacity: 0.45; cursor: not-allowed; }
         <label for="prefillMode">Prefill Engine</label>
         <select id="prefillMode">
           <option value="ref-cuda" selected>Fast CUDA (~1s)</option>
-          <option value="nvcodec">100% NVENC+NVDEC</option>
+          <option value="nvcodec">100% 4K Batched Codec</option>
         </select>
       </div>
       <div class="ctrl-row">
-        <label for="hevcTr">1080p HEVC Weight Atlas</label>
+        <label for="hevcTr">4K Flat-Pilot HEVC Atlas</label>
         <input type="checkbox" id="hevcTr" checked>
       </div>
       <div class="ctrl-row">
-        <label for="bipred">1080p H.264 Bipred Combine</label>
+        <label for="bipred">512x64 H.264 Bipred Combine</label>
         <input type="checkbox" id="bipred" checked>
       </div>
       <div class="ctrl-row">
-        <label for="wpDense">Dense Weight Planes</label>
+        <label for="wpDense">Precision Preset</label>
         <select id="wpDense">
-          <option value="2" selected>2-Plane (42 dB)</option>
-          <option value="1">1-Plane (28 dB, 2x faster)</option>
+          <option value="1" selected>Fast 4K (wp=1/1, 6b/5b)</option>
+          <option value="2">Max-Acc (wp=2/1, 8b/6b)</option>
         </select>
       </div>
       <div class="ctrl-row">
         <label for="wpMoe">MoE Weight Planes</label>
         <select id="wpMoe">
-          <option value="1" selected>1-Plane (28 dB)</option>
-          <option value="2">2-Plane (42 dB)</option>
+          <option value="1" selected>1-Plane (Native 4bpw)</option>
+          <option value="2">2-Plane (Full Range)</option>
         </select>
       </div>
       <div class="ctrl-row">
@@ -283,7 +283,7 @@ button.send:disabled { opacity: 0.45; cursor: not-allowed; }
   <main>
     <div class="progress-strip">
       <div class="progress-top">
-        <span class="stage" id="progStage">IDLE -- Ready for prompt on 1080p NVENC + 1080p NVDEC</span>
+        <span class="stage" id="progStage">IDLE -- Ready for prompt on 4K Multi-Tier Async NVENC + NVDEC</span>
         <span id="progCount">Layer 0 / 41</span>
       </div>
       <div class="bar-track"><div class="bar-fill fill-lyr" id="bLayer"></div></div>
@@ -291,13 +291,13 @@ button.send:disabled { opacity: 0.45; cursor: not-allowed; }
 
     <div id="messages">
       <div class="welcome">
-        <strong>Qwen4-35B-A3B EXL3-MCG is resident in RTX 3090 Ti VRAM (17.41 GiB, 40/40 MoE layers).</strong><br><br>
-        Default decode runs every EXL3/BF16 linear projection through <code>1080p NVENC H.264 ME-Only</code> + <code>1080p HEVC Lossless NVENC -&gt; NVDEC</code> and every HC/MoE residual combine through <code>1080p H.264 NVDEC Explicit Weighted Biprediction</code> (~58 s/tok warm, ~85 s cold token 1 while populating the 16 GiB HEVC weight video atlas). Switch <code>Prefill Engine</code> to <code>100% NVENC+NVDEC</code> for zero-CUDA prefill, or flip either <code>Causal Sabotage</code> toggle to watch hardware dependency collapse logits live.
+        <strong>Qwen4-35B-A3B EXL3-MCG is resident in RTX 3090 Ti VRAM (17.47 GiB, 40/40 MoE layers).</strong><br><br>
+        Default decode runs every EXL3/BF16 linear projection through <code>4K Multi-Tier H.264 ME-Only (4096x{400,1024,2048,4096})</code> overlapped concurrently via 2-thread lookahead prefetch with <code>Flat-Pilot HEVC Lossless NVENC -&gt; NVDEC</code>, plus every HC/MoE residual combine through <code>512x64 H.264 NVDEC 3-Lane Weighted Biprediction</code> (~14.5 s/tok warm = 0.069 tok/s, 4.04x faster than 1080p, 4.0 GiB HEVC atlas). Switch <code>Prefill Engine</code> to <code>100% 4K Batched Codec</code> for zero-CUDA batched prefill (0.061-0.081 tok/s), or flip either <code>Causal Sabotage</code> toggle to verify hardware dependency live.
       </div>
     </div>
 
     <form class="composer" id="chatForm">
-      <textarea id="promptInput" rows="1" placeholder="Send a message to Qwen4-35B-A3B running on 1080p NVENC + 1080p NVDEC... (Enter to send, Shift+Enter for newline)"></textarea>
+      <textarea id="promptInput" rows="1" placeholder="Send a message to Qwen4-35B-A3B running on 4K Async NVENC + NVDEC... (Enter to send, Shift+Enter for newline)"></textarea>
       <button class="send" id="btnSend" type="submit">SEND</button>
     </form>
   </main>
@@ -423,19 +423,21 @@ async function sendMessage(text) {
   const sabD  = $('sabDec').checked ? 1 : 0;
 
   const a = appendBubble('assistant', '');
-  a.mspan.textContent = (dMode === 'nvcodec' ? '1080p NVENC+NVDEC' : 'CUDA FP32') +
+  a.mspan.textContent = (dMode === 'nvcodec' ? '4K Async NVENC+NVDEC' : 'CUDA FP32') +
                         (sabE ? ' [SABOTAGE NVENC]' : '') + (sabD ? ' [SABOTAGE NVDEC]' : '');
 
+  const wpD = parseInt($('wpDense').value, 10);
   const payload = {
     message: text,
     decode_mode: dMode,
     prefill_mode: pMode,
     hevc_transport: $('hevcTr').checked ? 1 : 0,
     nvdec_bipred: $('bipred').checked ? 1 : 0,
-    wplanes_dense: parseInt($('wpDense').value, 10),
+    wplanes_dense: wpD,
     wplanes_moe: parseInt($('wpMoe').value, 10),
-    act_bits_dense: parseInt($('wpDense').value, 10) === 2 ? 8 : 6,
-    act_bits_moe: 6,
+    act_bits_dense: wpD === 2 ? 8 : 6,
+    act_bits_moe: wpD === 2 ? 6 : 5,
+    moe_wrange: wpD === 2 ? 104 : 48,
     max_tokens: parseInt($('maxTok').value, 10) || 32,
     temperature: parseFloat($('temp').value) || 0.0,
     top_k: 40,
@@ -532,7 +534,7 @@ $('btnStop').addEventListener('click', async () => {
 });
 $('btnReset').addEventListener('click', async () => {
   await fetch('/api/reset', { method: 'POST' });
-  $('messages').innerHTML = '<div class="welcome"><strong>Context reset (KV + GDN + PLE cleared; warm 1080p HEVC Weight Video Atlas preserved in RAM).</strong></div>';
+  $('messages').innerHTML = '<div class="welcome"><strong>Context reset (KV + GDN + PLE cleared; warm 4K HEVC Weight Video Atlas preserved in RAM).</strong></div>';
   $('bLayer').style.width = '0%';
   $('progCount').textContent = 'Layer 0 / 41';
   $('progStage').textContent = 'IDLE -- Context cleared';

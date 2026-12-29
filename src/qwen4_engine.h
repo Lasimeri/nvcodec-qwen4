@@ -51,6 +51,16 @@ int32_t qwen4_forward_token_ex(Qwen4Engine *q4, int32_t token_id, int pos,
                                volatile int *cancel_flag,
                                Qwen4LayerProgressCb progress_cb, void *cb_ud);
 
+/* Batched T-token prefill across positions [start_pos .. start_pos + n_tokens - 1]:
+   Decodes every weight matrix ONCE via NVDEC for all T tokens (with expert-grouped MoE
+   batching) while executing exact causal conv1d, GDN recurrence, IMRoPE, KV cache, and PLE.
+   Returns number of tokens prefilled (< n_tokens if cancelled). */
+int qwen4_prefill_batch_ex(Qwen4Engine *q4, const int32_t *token_ids, int n_tokens, int start_pos,
+                           volatile int *cancel_flag,
+                           Qwen4LayerProgressCb progress_cb, void *cb_ud);
+
+int qwen4_prefill_batch(Qwen4Engine *q4, const int32_t *token_ids, int n_tokens, int start_pos);
+
 void qwen4_reset_stats(Qwen4Engine *q4);
 void qwen4_get_stats(const Qwen4Engine *q4, NvCodecStats *out);
 int32_t qwen4_vocab_size(void);

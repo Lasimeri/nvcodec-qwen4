@@ -40,10 +40,10 @@ $(BUILD)/qwen4_engine.o: src/qwen4_engine.cu src/qwen4_engine.h src/nvcodec_comp
 $(TARGET): $(BUILD)/main.o $(BUILD)/server.o $(BUILD)/safetensors.o $(BUILD)/tokenizer.o $(BUILD)/nvcodec_compute.o $(BUILD)/qwen4_engine.o
 	$(NVCC) -arch=$(ARCH) $^ -ldl -lm -lpthread -o $@
 
-probes: $(BUILD)/probe_nvcodec_silicon $(BUILD)/probe_nvenc_dot $(BUILD)/probe_nvenc_exl3_accuracy $(BUILD)/probe_nvdec_compute
+probes: $(BUILD)/probe_nvcodec_silicon $(BUILD)/probe_nvenc_dot $(BUILD)/probe_nvenc_exl3_accuracy $(BUILD)/probe_nvdec_compute $(BUILD)/probe_max_codec_perf $(BUILD)/probe_nvdec_turbo $(BUILD)/probe_entropy_nvdec $(BUILD)/probe_tiers
 
 $(BUILD)/probe_%: src/probe_%.c | $(BUILD)
-	$(CC) $(PROBEC) $< -ldl -lm -o $@
+	$(CC) $(PROBEC) $< -ldl -lm -lpthread -o $@
 
 tests: $(BUILD)/test_io $(BUILD)/test_nvcodec_compute
 
@@ -51,7 +51,7 @@ $(BUILD)/test_io: src/test_io.c $(BUILD)/safetensors.o $(BUILD)/tokenizer.o | $(
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(BUILD)/test_nvcodec_compute: src/test_nvcodec_compute.cu $(BUILD)/nvcodec_compute.o $(BUILD)/safetensors.o | $(BUILD)
-	$(NVCC) $(NVFLAGS) $^ -ldl -lm -o $@
+	$(NVCC) $(NVFLAGS) $^ -ldl -lm -lpthread -o $@
 
 clean:
 	rm -rf $(BUILD) src/web_ui.h

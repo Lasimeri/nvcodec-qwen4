@@ -210,14 +210,48 @@ struct Qwen4Engine {
     float *d_attn_out;           /* [16, 256] */
 
     float *d_router_logits;      /* [256] */
-    float *d_exp_gate;           /* [512] */
-    float *d_exp_up;             /* [512] */
-    float *d_exp_down;           /* [2048] */
+    float *d_exp_gate;           /* [Q4_TOP_K * 512] fused 8-expert scratch */
+    float *d_exp_up;             /* [Q4_TOP_K * 512] fused 8-expert scratch */
+    float *d_exp_down;           /* [Q4_TOP_K * 2048] fused 8-expert scratch */
+    float *d_sh_gate_buf;        /* [512] */
+    float *d_sh_up_buf;          /* [512] */
     float *d_moe_accum;          /* [2048] */
     float *d_sh_out;             /* [2048] */
     float *d_sh_gate_scalar;     /* [1] */
     float *d_logits;             /* [248320] */
     int32_t *d_argmax_idx;       /* [1] */
+
+    /* Batched T-token prefill scratch (lazily allocated up to Q4_PF_CHUNK=32 tokens) */
+    int    pf_cap;
+    float *d_pf_res_hc;          /* [T, 8192] */
+    float *d_pf_res_tmp;         /* [T, 8192] */
+    float *d_pf_xn;              /* [T, 8192] */
+    float *d_pf_hc_lo;           /* [T, 256] */
+    float *d_pf_hc_gate;         /* [T, 8192] */
+    float *d_pf_cur;             /* [T, 2048] */
+    float *d_pf_inject;          /* [T, 4] */
+    float *d_pf_block_out;       /* [T, 2048] */
+    float *d_pf_qkv;             /* [T, 8192] */
+    float *d_pf_z;               /* [T, 4096] */
+    float *d_pf_a;               /* [T, 32] */
+    float *d_pf_b;               /* [T, 32] */
+    float *d_pf_gdn_out;         /* [T, 4096] */
+    float *d_pf_attn_k;          /* [T, 512] */
+    float *d_pf_attn_v;          /* [T, 512] */
+    float *d_pf_attn_out;        /* [T, 4096] */
+    float *d_pf_router;          /* [T, 256] */
+    float *d_pf_sh_gate;         /* [T, 512] */
+    float *d_pf_sh_up;           /* [T, 512] */
+    float *d_pf_sh_out;          /* [T, 2048] */
+    float *d_pf_sh_g;            /* [T] */
+    float *d_pf_moe_accum;       /* [T, 2048] */
+    float *d_pf_exp_x;           /* [T, 2048] gathered inputs for grouped expert batch */
+    float *d_pf_exp_gate;        /* [T, 512] */
+    float *d_pf_exp_up;          /* [T, 512] */
+    float *d_pf_exp_down;        /* [T, 2048] */
+    float *d_pf_ple_emb;         /* [T, 2048] */
+    float *d_pf_ple_key;         /* [T, 8192] */
+    float *d_pf_ple_val;         /* [T, 2048] */
 
     MemChunk *allocs;
     Qwen4LoadInfo load_info;
@@ -564,6 +598,19 @@ static __global__ void k_axpy(float * __restrict__ dst, const float * __restrict
     if (i < n) dst[i] += w * src[i];
 }
 
+/* Fused 8-expert MoE weighted reduction: out[d] = sum_{k=0..7} w[k] * down[k*D + d] */
+static __global__ void k_moe_weighted_sum8(const float * __restrict__ downs,
+                                           float w0, float w1, float w2, float w3,
+                                           float w4, float w5, float w6, float w7,
+                                           float * __restrict__ out, int D) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    out[d] = w0 * downs[0 * D + d] + w1 * downs[1 * D + d]
+           + w2 * downs[2 * D + d] + w3 * downs[3 * D + d]
+           + w4 * downs[4 * D + d] + w5 * downs[5 * D + d]
+           + w6 * downs[6 * D + d] + w7 * downs[7 * D + d];
+}
+
 /* Greedy argmax over vocab [248320] */
 static __global__ void k_argmax(const float * __restrict__ logits, int n, int32_t * __restrict__ out_idx) {
     __shared__ float s_val[256];
@@ -878,9 +925,11 @@ Qwen4Engine *qwen4_create(const Qwen4Config *cfg, Qwen4LoadInfo *info_out) {
     q4->d_attn_out     = (float *)q4_alloc(q4, Q4_ATTN_QH * Q4_ATTN_HD * sizeof(float), 0);
 
     q4->d_router_logits = (float *)q4_alloc(q4, Q4_N_EXPERTS * sizeof(float), 0);
-    q4->d_exp_gate      = (float *)q4_alloc(q4, Q4_MOE_FF * sizeof(float), 0);
-    q4->d_exp_up        = (float *)q4_alloc(q4, Q4_MOE_FF * sizeof(float), 0);
-    q4->d_exp_down      = (float *)q4_alloc(q4, Q4_HIDDEN * sizeof(float), 0);
+    q4->d_exp_gate      = (float *)q4_alloc(q4, (size_t)Q4_TOP_K * Q4_MOE_FF * sizeof(float), 0);
+    q4->d_exp_up        = (float *)q4_alloc(q4, (size_t)Q4_TOP_K * Q4_MOE_FF * sizeof(float), 0);
+    q4->d_exp_down      = (float *)q4_alloc(q4, (size_t)Q4_TOP_K * Q4_HIDDEN * sizeof(float), 0);
+    q4->d_sh_gate_buf   = (float *)q4_alloc(q4, Q4_MOE_FF * sizeof(float), 0);
+    q4->d_sh_up_buf     = (float *)q4_alloc(q4, Q4_MOE_FF * sizeof(float), 0);
     q4->d_moe_accum     = (float *)q4_alloc(q4, Q4_HIDDEN * sizeof(float), 0);
     q4->d_sh_out        = (float *)q4_alloc(q4, Q4_HIDDEN * sizeof(float), 0);
     q4->d_sh_gate_scalar= (float *)q4_alloc(q4, sizeof(float), 0);
@@ -963,25 +1012,40 @@ int qwen4_max_seq_len(const Qwen4Engine *q4) {
 /* ============================================================================
  * Forward Pass Sub-Blocks
  * ============================================================================ */
-static inline void run_exl3(Qwen4Engine *q4, const Exl3Linear *W, const float *d_x, float *d_y, int is_dense) {
-    nvcodec_exl3_gemv(q4->nvc, W->d_trellis, W->d_suh, W->d_svh, W->K, W->N, W->bits, d_x, d_y, is_dense);
-}
-
 static inline void run_bf16(Qwen4Engine *q4, const Bf16Linear *W, const float *d_x, float *d_y, int is_dense) {
     nvcodec_bf16_gemv(q4->nvc, W->d_w, W->K, W->N, d_x, d_y, is_dense);
 }
 
-static void run_hc_mix(Qwen4Engine *q4, const HcMixerWeights *hc, const float *d_res_hc,
-                       float *d_cur, float *h_inject_out) {
+static inline NvCodecGemvOp mk_exl3_op(const Exl3Linear *W, const float *d_x, float *d_y, int is_dense) {
+    NvCodecGemvOp op;
+    op.d_trellis = W->d_trellis; op.d_suh = W->d_suh; op.d_svh = W->d_svh; op.d_bf16 = NULL;
+    op.d_x = d_x; op.d_y = d_y; op.K = W->K; op.N = W->N; op.bits = W->bits; op.is_dense = is_dense;
+    return op;
+}
+
+static inline NvCodecGemvOp mk_bf16_op(const Bf16Linear *W, const float *d_x, float *d_y, int is_dense) {
+    NvCodecGemvOp op;
+    op.d_trellis = NULL; op.d_suh = NULL; op.d_svh = NULL; op.d_bf16 = W->d_w;
+    op.d_x = d_x; op.d_y = d_y; op.K = W->K; op.N = W->N; op.bits = 0; op.is_dense = is_dense;
+    return op;
+}
+
+static void run_hc_mix_ex(Qwen4Engine *q4, const HcMixerWeights *hc, const float *d_res_hc,
+                          float *d_cur, float *h_inject_out,
+                          const NvCodecGemvOp *next_ops, int n_next) {
     k_grouped_rmsnorm<<<Q4_HC, 256>>>(d_res_hc, hc->d_norm, q4->d_xn, Q4_HC, Q4_HIDDEN, Q4_EPS);
     if (hc->is_bf16_mix) {
-        run_bf16(q4, &hc->down_bf16, q4->d_xn, q4->d_hc_lo, 1);
+        NvCodecGemvOp op_d = mk_bf16_op(&hc->down_bf16, q4->d_xn, q4->d_hc_lo, 1);
+        NvCodecGemvOp op_u = mk_bf16_op(&hc->up_bf16, q4->d_hc_lo, q4->d_hc_gate, 1);
+        nvcodec_gemv_fused_ex(q4->nvc, &op_d, 1, &op_u, 1);
         k_scale_silu<<<(Q4_HC_LR + 127) / 128, 128>>>(q4->d_hc_lo, 0.25f, Q4_HC_LR);
-        run_bf16(q4, &hc->up_bf16, q4->d_hc_lo, q4->d_hc_gate, 1);
+        nvcodec_gemv_fused_ex(q4->nvc, &op_u, 1, next_ops, n_next);
     } else {
-        run_exl3(q4, &hc->down_exl3, q4->d_xn, q4->d_hc_lo, 1);
+        NvCodecGemvOp op_d = mk_exl3_op(&hc->down_exl3, q4->d_xn, q4->d_hc_lo, 1);
+        NvCodecGemvOp op_u = mk_exl3_op(&hc->up_exl3, q4->d_hc_lo, q4->d_hc_gate, 1);
+        nvcodec_gemv_fused_ex(q4->nvc, &op_d, 1, &op_u, 1);
         k_scale_silu<<<(Q4_HC_LR + 127) / 128, 128>>>(q4->d_hc_lo, 0.25f, Q4_HC_LR);
-        run_exl3(q4, &hc->up_exl3, q4->d_hc_lo, q4->d_hc_gate, 1);
+        nvcodec_gemv_fused_ex(q4->nvc, &op_u, 1, next_ops, n_next);
         if (h_inject_out) {
             run_bf16(q4, &hc->inject, q4->d_xn, q4->d_inject, 1);
             float h_inj[4];
@@ -1032,9 +1096,15 @@ static void run_layer1_ple(Qwen4Engine *q4, int pos) {
     }
     cudaMemcpy(q4->d_ple_emb, h_emb, Q4_HIDDEN * sizeof(float), cudaMemcpyHostToDevice);
 
-    /* 2. EXL3 projections via 1080p NVENC + NVDEC */
-    run_exl3(q4, &q4->ple.key_proj,   q4->d_ple_emb, q4->d_ple_key, 1);
-    run_exl3(q4, &q4->ple.value_proj, q4->d_ple_emb, q4->d_ple_val, 1);
+    /* 2. Fused EXL3 projections (key_proj + value_proj) with lookahead to layer 1 attn_hc.down */
+    {
+        NvCodecGemvOp pops[2] = {
+            mk_exl3_op(&q4->ple.key_proj,   q4->d_ple_emb, q4->d_ple_key, 1),
+            mk_exl3_op(&q4->ple.value_proj, q4->d_ple_emb, q4->d_ple_val, 1)
+        };
+        NvCodecGemvOp nxt = mk_exl3_op(&q4->layers[Q4_PLE_LAYER].attn_hc.down_exl3, q4->d_xn, q4->d_hc_lo, 1);
+        nvcodec_gemv_fused_ex(q4->nvc, pops, 2, &nxt, 1);
+    }
 
     /* 3. Grouped RMSNorm -> signed-sqrt sigmoid gate -> norm_conv -> dilated conv1d -> res_hc add */
     k_grouped_rmsnorm<<<Q4_HC, 256>>>(q4->d_ple_key, q4->ple.d_norm_key,   q4->d_ple_conv_out, Q4_HC, Q4_HIDDEN, Q4_EPS);
@@ -1046,14 +1116,19 @@ static void run_layer1_ple(Qwen4Engine *q4, int pos) {
 }
 
 static void run_gdn_block(Qwen4Engine *q4, const Qwen4Layer *L) {
-    run_exl3(q4, &L->gdn_qkv, q4->d_cur, q4->d_qkv, 1);
-    run_exl3(q4, &L->gdn_z,   q4->d_cur, q4->d_z,   1);
-    run_bf16(q4, &L->gdn_a,   q4->d_cur, q4->d_a,   1);
-    run_bf16(q4, &L->gdn_b,   q4->d_cur, q4->d_b,   1);
+    /* Fuse qkv (8192) + z (4096) + a (32) + b (32) with lookahead to gdn_out! */
+    NvCodecGemvOp gops[4] = {
+        mk_exl3_op(&L->gdn_qkv, q4->d_cur, q4->d_qkv, 1),
+        mk_exl3_op(&L->gdn_z,   q4->d_cur, q4->d_z,   1),
+        mk_bf16_op(&L->gdn_a,   q4->d_cur, q4->d_a,   1),
+        mk_bf16_op(&L->gdn_b,   q4->d_cur, q4->d_b,   1)
+    };
+    NvCodecGemvOp op_out = mk_exl3_op(&L->gdn_out, q4->d_gdn_out, q4->d_block_out, 1);
+    NvCodecGemvOp nxt_hc = mk_exl3_op(&L->mlp_hc.down_exl3, q4->d_xn, q4->d_hc_lo, 1);
+    nvcodec_gemv_fused_ex(q4->nvc, gops, 4, &op_out, 1);
 
     k_gdn_conv1d_silu<<<(Q4_GDN_QKV_DIM + 255) / 256, 256>>>(
         q4->d_qkv, L->d_gdn_conv_w, q4->d_gdn_conv_hist[L->gdn_idx], Q4_GDN_QKV_DIM);
-    /* L2-normalize Q[16,128] and K[16,128] = 32 heads of 128 at qkv[0..4095] */
     k_gdn_l2_norm<<<32, 128>>>(q4->d_qkv, 32, Q4_GDN_HD, Q4_EPS);
 
     k_gdn_recurrence_and_norm<<<Q4_GDN_VH, 128>>>(
@@ -1061,13 +1136,19 @@ static void run_gdn_block(Qwen4Engine *q4, const Qwen4Layer *L) {
         L->d_gdn_neg_exp_A, L->d_gdn_dt_bias, L->d_gdn_norm,
         q4->d_gdn_state[L->gdn_idx], q4->d_gdn_out);
 
-    run_exl3(q4, &L->gdn_out, q4->d_gdn_out, q4->d_block_out, 1);
+    nvcodec_gemv_fused_ex(q4->nvc, &op_out, 1, &nxt_hc, 1);
 }
 
 static void run_full_attn_block(Qwen4Engine *q4, const Qwen4Layer *L, int pos) {
-    run_exl3(q4, &L->attn_q, q4->d_cur, q4->d_qkv,    1); /* [8192] = 16x(Q256, Gate256) */
-    run_exl3(q4, &L->attn_k, q4->d_cur, q4->d_attn_k, 1); /* [512] */
-    run_exl3(q4, &L->attn_v, q4->d_cur, q4->d_attn_v, 1); /* [512] */
+    /* Fuse q (8192) + k (512) + v (512) with lookahead to attn_o! */
+    NvCodecGemvOp aops[3] = {
+        mk_exl3_op(&L->attn_q, q4->d_cur, q4->d_qkv,    1),
+        mk_exl3_op(&L->attn_k, q4->d_cur, q4->d_attn_k, 1),
+        mk_exl3_op(&L->attn_v, q4->d_cur, q4->d_attn_v, 1)
+    };
+    NvCodecGemvOp op_o   = mk_exl3_op(&L->attn_o, q4->d_attn_out, q4->d_block_out, 1);
+    NvCodecGemvOp nxt_hc = mk_exl3_op(&L->mlp_hc.down_exl3, q4->d_xn, q4->d_hc_lo, 1);
+    nvcodec_gemv_fused_ex(q4->nvc, aops, 3, &op_o, 1);
 
     k_split_q_gate<<<(Q4_ATTN_QH * Q4_ATTN_HD + 255) / 256, 256>>>(q4->d_qkv, q4->d_attn_q, q4->d_attn_gate);
     k_head_rmsnorm<<<Q4_ATTN_QH,  256>>>(q4->d_attn_q, L->d_q_norm, Q4_ATTN_QH,  Q4_ATTN_HD, Q4_EPS);
@@ -1076,7 +1157,6 @@ static void run_full_attn_block(Qwen4Engine *q4, const Qwen4Layer *L, int pos) {
     k_imrope_1d<<<Q4_ATTN_QH,  32>>>(q4->d_attn_q, Q4_ATTN_QH,  Q4_ATTN_HD, pos);
     k_imrope_1d<<<Q4_ATTN_KVH, 32>>>(q4->d_attn_k, Q4_ATTN_KVH, Q4_ATTN_HD, pos);
 
-    /* Append K, V into KV cache at slot pos */
     size_t kv_step = (size_t)Q4_ATTN_KVH * Q4_ATTN_HD;
     cudaMemcpy(q4->d_kv_k[L->full_attn_idx] + (size_t)pos * kv_step, q4->d_attn_k, kv_step * sizeof(float), cudaMemcpyDeviceToDevice);
     cudaMemcpy(q4->d_kv_v[L->full_attn_idx] + (size_t)pos * kv_step, q4->d_attn_v, kv_step * sizeof(float), cudaMemcpyDeviceToDevice);
@@ -1086,16 +1166,21 @@ static void run_full_attn_block(Qwen4Engine *q4, const Qwen4Layer *L, int pos) {
         q4->d_kv_k[L->full_attn_idx], q4->d_kv_v[L->full_attn_idx],
         q4->d_attn_out, pos + 1);
 
-    run_exl3(q4, &L->attn_o, q4->d_attn_out, q4->d_block_out, 1);
+    nvcodec_gemv_fused_ex(q4->nvc, &op_o, 1, &nxt_hc, 1);
 }
 
-static void run_moe_block(Qwen4Engine *q4, const Qwen4Layer *L) {
-    /* 1. Router logits [256] via 1080p NVENC (BF16 GEMV) */
-    run_bf16(q4, &L->router, q4->d_cur, q4->d_router_logits, 1);
+static void run_moe_block(Qwen4Engine *q4, const Qwen4Layer *L, const NvCodecGemvOp *next_layer_op) {
+    /* 1. Router logits [256] with immediate lookahead to sh_gate+sh_up! */
+    NvCodecGemvOp op_rtr = mk_bf16_op(&L->router, q4->d_cur, q4->d_router_logits, 1);
+    NvCodecGemvOp sh_ops[2] = {
+        mk_exl3_op(&L->sh_gate, q4->d_cur, q4->d_sh_gate_buf, 1),
+        mk_exl3_op(&L->sh_up,   q4->d_cur, q4->d_sh_up_buf,   1)
+    };
+    nvcodec_gemv_fused_ex(q4->nvc, &op_rtr, 1, sh_ops, 2);
+
     float h_rl[Q4_N_EXPERTS];
     cudaMemcpy(h_rl, q4->d_router_logits, Q4_N_EXPERTS * sizeof(float), cudaMemcpyDeviceToHost);
 
-    /* Softmax over 256 + top-8 selection + renormalization */
     float mx = h_rl[0];
     for (int i = 1; i < Q4_N_EXPERTS; i++) if (h_rl[i] > mx) mx = h_rl[i];
     double sum_e = 0.0;
@@ -1120,22 +1205,36 @@ static void run_moe_block(Qwen4Engine *q4, const Qwen4Layer *L) {
     }
     for (int k = 0; k < Q4_TOP_K; k++) top_w[k] /= top_sum;
 
-    /* 2. Execute top-8 routed 4bpw EXL3-MCG experts on 1080p NVENC + NVDEC */
-    cudaMemset(q4->d_moe_accum, 0, Q4_HIDDEN * sizeof(float));
+    /* Prepare all routed expert op arrays right now so every step prefetches the next! */
+    NvCodecGemvOp gu_ops[Q4_TOP_K * 2];
+    NvCodecGemvOp dn_ops[Q4_TOP_K];
     for (int k = 0; k < Q4_TOP_K; k++) {
         int e = top_idx[k];
-        run_exl3(q4, &L->exp_gate[e], q4->d_cur,      q4->d_exp_gate, 0);
-        run_exl3(q4, &L->exp_up[e],   q4->d_cur,      q4->d_exp_up,   0);
-        k_swiglu<<<(Q4_MOE_FF + 127) / 128, 128>>>(q4->d_exp_gate, q4->d_exp_up, Q4_MOE_FF);
-        run_exl3(q4, &L->exp_down[e], q4->d_exp_gate, q4->d_exp_down, 0);
-        k_axpy<<<(Q4_HIDDEN + 255) / 256, 256>>>(q4->d_moe_accum, q4->d_exp_down, top_w[k], Q4_HIDDEN);
+        gu_ops[2 * k + 0] = mk_exl3_op(&L->exp_gate[e], q4->d_cur, q4->d_exp_gate + (size_t)k * Q4_MOE_FF, 0);
+        gu_ops[2 * k + 1] = mk_exl3_op(&L->exp_up[e],   q4->d_cur, q4->d_exp_up   + (size_t)k * Q4_MOE_FF, 0);
+        dn_ops[k]         = mk_exl3_op(&L->exp_down[e], q4->d_exp_gate + (size_t)k * Q4_MOE_FF,
+                                       q4->d_exp_down + (size_t)k * Q4_HIDDEN, 0);
     }
+    NvCodecGemvOp op_sh_dn = mk_exl3_op(&L->sh_down, q4->d_sh_gate_buf, q4->d_sh_out, 1);
 
-    /* 3. Execute shared 8bpw EXL3-MCG expert + sigmoid gate, combine via 1080p H.264 NVDEC weighted bipred! */
-    run_exl3(q4, &L->sh_gate, q4->d_cur,      q4->d_exp_gate, 1);
-    run_exl3(q4, &L->sh_up,   q4->d_cur,      q4->d_exp_up,   1);
-    k_swiglu<<<(Q4_MOE_FF + 127) / 128, 128>>>(q4->d_exp_gate, q4->d_exp_up, Q4_MOE_FF);
-    run_exl3(q4, &L->sh_down, q4->d_exp_gate, q4->d_sh_out,   1);
+    /* 2. Shared gate+up (prefetched during router!) -> prefetches routed gate+up Frame 0! */
+    nvcodec_gemv_fused_ex(q4->nvc, sh_ops, 2, gu_ops, Q4_TOP_K * 2);
+    k_swiglu<<<(Q4_MOE_FF + 127) / 128, 128>>>(q4->d_sh_gate_buf, q4->d_sh_up_buf, Q4_MOE_FF);
+
+    /* 3. Routed 16x gate+up (6+6+4 T2 cadence!) -> prefetches routed down Frame 0! */
+    nvcodec_gemv_fused_ex(q4->nvc, gu_ops, Q4_TOP_K * 2, dn_ops, Q4_TOP_K);
+    k_swiglu<<<(Q4_TOP_K * Q4_MOE_FF + 255) / 256, 256>>>(q4->d_exp_gate, q4->d_exp_up, Q4_TOP_K * Q4_MOE_FF);
+
+    /* 4. Routed 8x down (4+4 T2 cadence!) -> prefetches shared down! */
+    nvcodec_gemv_fused_ex(q4->nvc, dn_ops, Q4_TOP_K, &op_sh_dn, 1);
+    k_moe_weighted_sum8<<<(Q4_HIDDEN + 255) / 256, 256>>>(
+        q4->d_exp_down,
+        top_w[0], top_w[1], top_w[2], top_w[3],
+        top_w[4], top_w[5], top_w[6], top_w[7],
+        q4->d_moe_accum, Q4_HIDDEN);
+
+    /* 5. Shared down -> prefetches next layer's attn_hc.down (or head_hc.down)! */
+    nvcodec_gemv_fused_ex(q4->nvc, &op_sh_dn, 1, next_layer_op, next_layer_op ? 1 : 0);
 
     run_bf16(q4, &L->sh_router, q4->d_cur, q4->d_sh_gate_scalar, 1);
     float sh_g_raw = 0.0f;
@@ -1187,15 +1286,45 @@ int32_t qwen4_forward_token_ex(Qwen4Engine *q4, int32_t token_id, int pos,
         const Qwen4Layer *L = &q4->layers[il];
         float inj_w[Q4_HC];
 
-        /* Attention / GDN block */
-        run_hc_mix(q4, &L->attn_hc, q4->d_res_hc, q4->d_cur, inj_w);
-        if (L->is_full_attn) run_full_attn_block(q4, L, pos);
-        else                 run_gdn_block(q4, L);
+        /* Attention / GDN block (with full lookahead into qkv+z / q+k+v!) */
+        if (L->is_full_attn) {
+            NvCodecGemvOp nxt[3] = {
+                mk_exl3_op(&L->attn_q, q4->d_cur, q4->d_qkv,    1),
+                mk_exl3_op(&L->attn_k, q4->d_cur, q4->d_attn_k, 1),
+                mk_exl3_op(&L->attn_v, q4->d_cur, q4->d_attn_v, 1)
+            };
+            run_hc_mix_ex(q4, &L->attn_hc, q4->d_res_hc, q4->d_cur, inj_w, nxt, 3);
+            run_full_attn_block(q4, L, pos);
+        } else {
+            NvCodecGemvOp nxt[4] = {
+                mk_exl3_op(&L->gdn_qkv, q4->d_cur, q4->d_qkv, 1),
+                mk_exl3_op(&L->gdn_z,   q4->d_cur, q4->d_z,   1),
+                mk_bf16_op(&L->gdn_a,   q4->d_cur, q4->d_a,   1),
+                mk_bf16_op(&L->gdn_b,   q4->d_cur, q4->d_b,   1)
+            };
+            run_hc_mix_ex(q4, &L->attn_hc, q4->d_res_hc, q4->d_cur, inj_w, nxt, 4);
+            run_gdn_block(q4, L);
+        }
         run_hc_combine(q4, q4->d_res_hc, q4->d_block_out, inj_w);
 
-        /* MoE FFN block */
-        run_hc_mix(q4, &L->mlp_hc, q4->d_res_hc, q4->d_cur, inj_w);
-        run_moe_block(q4, L);
+        /* MoE FFN block (with lookahead into router -> shared -> routed -> next layer HC!) */
+        NvCodecGemvOp op_rtr = mk_bf16_op(&L->router, q4->d_cur, q4->d_router_logits, 1);
+        run_hc_mix_ex(q4, &L->mlp_hc, q4->d_res_hc, q4->d_cur, inj_w, &op_rtr, 1);
+
+        NvCodecGemvOp next_layer_op;
+        const NvCodecGemvOp *next_ptr = NULL;
+        if (il + 1 < Q4_LAYERS) {
+            if (il + 1 == Q4_PLE_LAYER) {
+                next_layer_op = mk_exl3_op(&q4->ple.key_proj, q4->d_ple_emb, q4->d_ple_key, 1);
+            } else {
+                next_layer_op = mk_exl3_op(&q4->layers[il + 1].attn_hc.down_exl3, q4->d_xn, q4->d_hc_lo, 1);
+            }
+            next_ptr = &next_layer_op;
+        } else if (compute_logits) {
+            next_layer_op = mk_bf16_op(&q4->head_hc.down_bf16, q4->d_xn, q4->d_hc_lo, 1);
+            next_ptr = &next_layer_op;
+        }
+        run_moe_block(q4, L, next_ptr);
         run_hc_combine(q4, q4->d_res_hc, q4->d_block_out, inj_w);
 
         if (progress_cb) {
@@ -1210,9 +1339,13 @@ int32_t qwen4_forward_token_ex(Qwen4Engine *q4, int32_t token_id, int pos,
     }
     if (cancel_flag && *cancel_flag) return -2;
 
-    /* 3. Final Hyper-Connection Mixer (serves as output norm) -> lm_head [248320] */
-    run_hc_mix(q4, &q4->head_hc, q4->d_res_hc, q4->d_cur, NULL);
-    run_exl3(q4, &q4->lm_head, q4->d_cur, q4->d_logits, 1);
+    /* 3. Final Hyper-Connection Mixer (prefetches lm_head Frame 0!) -> lm_head [248320] (prefetches layer 0 next token!) */
+    {
+        NvCodecGemvOp op_lm = mk_exl3_op(&q4->lm_head, q4->d_cur, q4->d_logits, 1);
+        NvCodecGemvOp op_l0 = mk_exl3_op(&q4->layers[0].attn_hc.down_exl3, q4->d_xn, q4->d_hc_lo, 1);
+        run_hc_mix_ex(q4, &q4->head_hc, q4->d_res_hc, q4->d_cur, NULL, &op_lm, 1);
+        nvcodec_gemv_fused_ex(q4->nvc, &op_lm, 1, &op_l0, 1);
+    }
 
     if (progress_cb) {
         progress_cb(total_steps, total_steps, "lm_head", cb_ud);
@@ -1230,6 +1363,401 @@ int32_t qwen4_forward_token_ex(Qwen4Engine *q4, int32_t token_id, int pos,
 int32_t qwen4_forward_token(Qwen4Engine *q4, int32_t token_id, int pos,
                             int compute_logits, float *h_logits_out) {
     return qwen4_forward_token_ex(q4, token_id, pos, compute_logits, h_logits_out, NULL, NULL, NULL);
+}
+
+/* ============================================================================
+ * Batched T-Token Video-Engine Prefill (Decodes Weights ONCE for All T Tokens!)
+ * ============================================================================ */
+#define Q4_PF_CHUNK 32
+
+static void q4_ensure_pf_scratch(Qwen4Engine *q4, int T) {
+    if (q4->pf_cap >= T) return;
+    int C = (T < Q4_PF_CHUNK) ? Q4_PF_CHUNK : T;
+    q4->pf_cap          = C;
+    q4->d_pf_res_hc     = (float *)q4_alloc(q4, (size_t)C * Q4_HC_DIM * sizeof(float), 0);
+    q4->d_pf_res_tmp    = (float *)q4_alloc(q4, (size_t)C * Q4_HC_DIM * sizeof(float), 0);
+    q4->d_pf_xn         = (float *)q4_alloc(q4, (size_t)C * Q4_HC_DIM * sizeof(float), 0);
+    q4->d_pf_hc_lo      = (float *)q4_alloc(q4, (size_t)C * Q4_HC_LR * sizeof(float), 0);
+    q4->d_pf_hc_gate    = (float *)q4_alloc(q4, (size_t)C * Q4_HC_DIM * sizeof(float), 0);
+    q4->d_pf_cur        = (float *)q4_alloc(q4, (size_t)C * Q4_HIDDEN * sizeof(float), 0);
+    q4->d_pf_inject     = (float *)q4_alloc(q4, (size_t)C * Q4_HC * sizeof(float), 0);
+    q4->d_pf_block_out  = (float *)q4_alloc(q4, (size_t)C * Q4_HIDDEN * sizeof(float), 0);
+    q4->d_pf_qkv        = (float *)q4_alloc(q4, (size_t)C * Q4_GDN_QKV_DIM * sizeof(float), 0);
+    q4->d_pf_z          = (float *)q4_alloc(q4, (size_t)C * Q4_GDN_Z_DIM * sizeof(float), 0);
+    q4->d_pf_a          = (float *)q4_alloc(q4, (size_t)C * Q4_GDN_VH * sizeof(float), 0);
+    q4->d_pf_b          = (float *)q4_alloc(q4, (size_t)C * Q4_GDN_VH * sizeof(float), 0);
+    q4->d_pf_gdn_out    = (float *)q4_alloc(q4, (size_t)C * Q4_GDN_Z_DIM * sizeof(float), 0);
+    q4->d_pf_attn_k     = (float *)q4_alloc(q4, (size_t)C * Q4_ATTN_KVH * Q4_ATTN_HD * sizeof(float), 0);
+    q4->d_pf_attn_v     = (float *)q4_alloc(q4, (size_t)C * Q4_ATTN_KVH * Q4_ATTN_HD * sizeof(float), 0);
+    q4->d_pf_attn_out   = (float *)q4_alloc(q4, (size_t)C * Q4_ATTN_QH * Q4_ATTN_HD * sizeof(float), 0);
+    q4->d_pf_router     = (float *)q4_alloc(q4, (size_t)C * Q4_N_EXPERTS * sizeof(float), 0);
+    q4->d_pf_sh_gate    = (float *)q4_alloc(q4, (size_t)C * Q4_MOE_FF * sizeof(float), 0);
+    q4->d_pf_sh_up      = (float *)q4_alloc(q4, (size_t)C * Q4_MOE_FF * sizeof(float), 0);
+    q4->d_pf_sh_out     = (float *)q4_alloc(q4, (size_t)C * Q4_HIDDEN * sizeof(float), 0);
+    q4->d_pf_sh_g       = (float *)q4_alloc(q4, (size_t)C * sizeof(float), 0);
+    q4->d_pf_moe_accum  = (float *)q4_alloc(q4, (size_t)C * Q4_HIDDEN * sizeof(float), 0);
+    q4->d_pf_exp_x      = (float *)q4_alloc(q4, (size_t)C * Q4_HIDDEN * sizeof(float), 0);
+    q4->d_pf_exp_gate   = (float *)q4_alloc(q4, (size_t)C * Q4_MOE_FF * sizeof(float), 0);
+    q4->d_pf_exp_up     = (float *)q4_alloc(q4, (size_t)C * Q4_MOE_FF * sizeof(float), 0);
+    q4->d_pf_exp_down   = (float *)q4_alloc(q4, (size_t)C * Q4_HIDDEN * sizeof(float), 0);
+    q4->d_pf_ple_emb    = (float *)q4_alloc(q4, (size_t)C * Q4_HIDDEN * sizeof(float), 0);
+    q4->d_pf_ple_key    = (float *)q4_alloc(q4, (size_t)C * Q4_HC_DIM * sizeof(float), 0);
+    q4->d_pf_ple_val    = (float *)q4_alloc(q4, (size_t)C * Q4_HIDDEN * sizeof(float), 0);
+}
+
+static inline void run_exl3_batch(Qwen4Engine *q4, const Exl3Linear *W,
+                                  const float *d_X, int x_stride,
+                                  float *d_Y, int y_stride, int T, int is_dense) {
+    nvcodec_exl3_gemm_batch(q4->nvc, W->d_trellis, W->d_suh, W->d_svh,
+                            W->K, W->N, W->bits, d_X, x_stride, d_Y, y_stride, T, is_dense);
+}
+
+static inline void run_bf16_batch(Qwen4Engine *q4, const Bf16Linear *W,
+                                  const float *d_X, int x_stride,
+                                  float *d_Y, int y_stride, int T, int is_dense) {
+    nvcodec_bf16_gemm_batch(q4->nvc, W->d_w, W->K, W->N, d_X, x_stride, d_Y, y_stride, T, is_dense);
+}
+
+static void run_hc_mix_batch(Qwen4Engine *q4, const HcMixerWeights *hc, int T, float h_inj_out[][4]) {
+    for (int t = 0; t < T; t++) {
+        k_grouped_rmsnorm<<<Q4_HC, 256>>>(q4->d_pf_res_hc + (size_t)t * Q4_HC_DIM, hc->d_norm,
+                                          q4->d_pf_xn + (size_t)t * Q4_HC_DIM, Q4_HC, Q4_HIDDEN, Q4_EPS);
+    }
+    run_exl3_batch(q4, &hc->down_exl3, q4->d_pf_xn, Q4_HC_DIM, q4->d_pf_hc_lo, Q4_HC_LR, T, 1);
+    k_scale_silu<<<(T * Q4_HC_LR + 255) / 256, 256>>>(q4->d_pf_hc_lo, 0.25f, T * Q4_HC_LR);
+    run_exl3_batch(q4, &hc->up_exl3, q4->d_pf_hc_lo, Q4_HC_LR, q4->d_pf_hc_gate, Q4_HC_DIM, T, 1);
+    run_bf16_batch(q4, &hc->inject, q4->d_pf_xn, Q4_HC_DIM, q4->d_pf_inject, Q4_HC, T, 1);
+
+    float h_raw[Q4_PF_CHUNK * Q4_HC];
+    cudaMemcpy(h_raw, q4->d_pf_inject, (size_t)T * Q4_HC * sizeof(float), cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; t++) {
+        for (int s = 0; s < Q4_HC; s++) {
+            h_inj_out[t][s] = 2.0f / (1.0f + expf(-0.25f * h_raw[t * Q4_HC + s]));
+        }
+        k_hc_pre_collapse<<<(Q4_HIDDEN + 255) / 256, 256>>>(
+            q4->d_pf_xn + (size_t)t * Q4_HC_DIM,
+            q4->d_pf_hc_gate + (size_t)t * Q4_HC_DIM,
+            q4->d_pf_cur + (size_t)t * Q4_HIDDEN, Q4_HIDDEN);
+    }
+}
+
+static void run_layer1_ple_batch(Qwen4Engine *q4, int start_pos, int T) {
+    float *h_emb = (float *)malloc((size_t)T * Q4_HIDDEN * sizeof(float));
+    for (int t = 0; t < T; t++) {
+        int pos = start_pos + t;
+        int64_t ctx[Q4_PLE_NGRAM];
+        ctx[0] = q4->token_history[pos];
+        int cut = 0;
+        for (int s = 1; s < Q4_PLE_NGRAM; s++) {
+            int32_t tk = (cut || (pos - s < 0)) ? -1 : q4->token_history[pos - s];
+            if (tk < 0 || tk == Q4_PLE_EOS) cut = 1;
+            ctx[s] = cut ? Q4_PLE_EOS : tk;
+        }
+        for (int n = 2; n <= Q4_PLE_NGRAM; n++) {
+            uint64_t mixed = (uint64_t)ctx[0] * q4->ple.multipliers[0];
+            for (int j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * q4->ple.multipliers[j];
+            int base = (n - 2) * Q4_PLE_PER_GRAM;
+            for (int g = 0; g < Q4_PLE_PER_GRAM; g++) {
+                int h = base + g;
+                uint64_t row = (mixed % q4->ple.vocabs[h]) + q4->ple.offsets[h];
+                const uint16_t *src = q4->ple.gguf_bf16 + row * Q4_PLE_HDIM;
+                float *dst = h_emb + (size_t)t * Q4_HIDDEN + h * Q4_PLE_HDIM;
+                for (int d = 0; d < Q4_PLE_HDIM; d++) dst[d] = st_bf16_to_f32(src[d]);
+            }
+        }
+    }
+    cudaMemcpy(q4->d_pf_ple_emb, h_emb, (size_t)T * Q4_HIDDEN * sizeof(float), cudaMemcpyHostToDevice);
+    free(h_emb);
+
+    run_exl3_batch(q4, &q4->ple.key_proj,   q4->d_pf_ple_emb, Q4_HIDDEN, q4->d_pf_ple_key, Q4_HC_DIM, T, 1);
+    run_exl3_batch(q4, &q4->ple.value_proj, q4->d_pf_ple_emb, Q4_HIDDEN, q4->d_pf_ple_val, Q4_HIDDEN, T, 1);
+
+    for (int t = 0; t < T; t++) {
+        float *res_t = q4->d_pf_res_hc + (size_t)t * Q4_HC_DIM;
+        k_grouped_rmsnorm<<<Q4_HC, 256>>>(q4->d_pf_ple_key + (size_t)t * Q4_HC_DIM, q4->ple.d_norm_key, q4->d_ple_conv_out, Q4_HC, Q4_HIDDEN, Q4_EPS);
+        k_grouped_rmsnorm<<<Q4_HC, 256>>>(res_t, q4->ple.d_norm_query, q4->d_ple_query, Q4_HC, Q4_HIDDEN, Q4_EPS);
+        k_ple_gate_value<<<Q4_HC, 256>>>(q4->d_ple_conv_out, q4->d_ple_query, q4->d_pf_ple_val + (size_t)t * Q4_HIDDEN, q4->d_ple_gated, Q4_HIDDEN);
+        k_grouped_rmsnorm<<<Q4_HC, 256>>>(q4->d_ple_gated, q4->ple.d_norm_conv, q4->d_ple_normc, Q4_HC, Q4_HIDDEN, Q4_EPS);
+        k_ple_dilated_conv_and_add<<<(Q4_HC_DIM + 255) / 256, 256>>>(
+            q4->d_ple_normc, q4->ple.d_conv_w, q4->d_ple_gated, q4->d_ple_conv_hist, res_t, Q4_HC_DIM);
+    }
+}
+
+static void run_gdn_batch(Qwen4Engine *q4, const Qwen4Layer *L, int T) {
+    run_exl3_batch(q4, &L->gdn_qkv, q4->d_pf_cur, Q4_HIDDEN, q4->d_pf_qkv, Q4_GDN_QKV_DIM, T, 1);
+    run_exl3_batch(q4, &L->gdn_z,   q4->d_pf_cur, Q4_HIDDEN, q4->d_pf_z,   Q4_GDN_Z_DIM,   T, 1);
+    run_bf16_batch(q4, &L->gdn_a,   q4->d_pf_cur, Q4_HIDDEN, q4->d_pf_a,   Q4_GDN_VH,      T, 1);
+    run_bf16_batch(q4, &L->gdn_b,   q4->d_pf_cur, Q4_HIDDEN, q4->d_pf_b,   Q4_GDN_VH,      T, 1);
+
+    for (int t = 0; t < T; t++) {
+        float *qkvt = q4->d_pf_qkv + (size_t)t * Q4_GDN_QKV_DIM;
+        k_gdn_conv1d_silu<<<(Q4_GDN_QKV_DIM + 255) / 256, 256>>>(
+            qkvt, L->d_gdn_conv_w, q4->d_gdn_conv_hist[L->gdn_idx], Q4_GDN_QKV_DIM);
+        k_gdn_l2_norm<<<32, 128>>>(qkvt, 32, Q4_GDN_HD, Q4_EPS);
+        k_gdn_recurrence_and_norm<<<Q4_GDN_VH, 128>>>(
+            qkvt,
+            q4->d_pf_z + (size_t)t * Q4_GDN_Z_DIM,
+            q4->d_pf_a + (size_t)t * Q4_GDN_VH,
+            q4->d_pf_b + (size_t)t * Q4_GDN_VH,
+            L->d_gdn_neg_exp_A, L->d_gdn_dt_bias, L->d_gdn_norm,
+            q4->d_gdn_state[L->gdn_idx],
+            q4->d_pf_gdn_out + (size_t)t * Q4_GDN_Z_DIM);
+    }
+
+    run_exl3_batch(q4, &L->gdn_out, q4->d_pf_gdn_out, Q4_GDN_Z_DIM, q4->d_pf_block_out, Q4_HIDDEN, T, 1);
+}
+
+static void run_full_attn_batch(Qwen4Engine *q4, const Qwen4Layer *L, int start_pos, int T) {
+    run_exl3_batch(q4, &L->attn_q, q4->d_pf_cur, Q4_HIDDEN, q4->d_pf_qkv,    Q4_GDN_QKV_DIM,            T, 1);
+    run_exl3_batch(q4, &L->attn_k, q4->d_pf_cur, Q4_HIDDEN, q4->d_pf_attn_k, Q4_ATTN_KVH * Q4_ATTN_HD,  T, 1);
+    run_exl3_batch(q4, &L->attn_v, q4->d_pf_cur, Q4_HIDDEN, q4->d_pf_attn_v, Q4_ATTN_KVH * Q4_ATTN_HD,  T, 1);
+
+    size_t kv_step = (size_t)Q4_ATTN_KVH * Q4_ATTN_HD;
+    for (int t = 0; t < T; t++) {
+        int pos = start_pos + t;
+        float *kt = q4->d_pf_attn_k + (size_t)t * kv_step;
+        float *vt = q4->d_pf_attn_v + (size_t)t * kv_step;
+        k_split_q_gate<<<(Q4_ATTN_QH * Q4_ATTN_HD + 255) / 256, 256>>>(
+            q4->d_pf_qkv + (size_t)t * Q4_GDN_QKV_DIM, q4->d_attn_q, q4->d_attn_gate);
+        k_head_rmsnorm<<<Q4_ATTN_QH,  256>>>(q4->d_attn_q, L->d_q_norm, Q4_ATTN_QH,  Q4_ATTN_HD, Q4_EPS);
+        k_head_rmsnorm<<<Q4_ATTN_KVH, 256>>>(kt,           L->d_k_norm, Q4_ATTN_KVH, Q4_ATTN_HD, Q4_EPS);
+        k_imrope_1d<<<Q4_ATTN_QH,  32>>>(q4->d_attn_q, Q4_ATTN_QH,  Q4_ATTN_HD, pos);
+        k_imrope_1d<<<Q4_ATTN_KVH, 32>>>(kt,           Q4_ATTN_KVH, Q4_ATTN_HD, pos);
+        cudaMemcpy(q4->d_kv_k[L->full_attn_idx] + (size_t)pos * kv_step, kt, kv_step * sizeof(float), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(q4->d_kv_v[L->full_attn_idx] + (size_t)pos * kv_step, vt, kv_step * sizeof(float), cudaMemcpyDeviceToDevice);
+        k_gqa_causal_and_gate<<<Q4_ATTN_QH, 256>>>(
+            q4->d_attn_q, q4->d_attn_gate,
+            q4->d_kv_k[L->full_attn_idx], q4->d_kv_v[L->full_attn_idx],
+            q4->d_pf_attn_out + (size_t)t * Q4_ATTN_QH * Q4_ATTN_HD, pos + 1);
+    }
+
+    run_exl3_batch(q4, &L->attn_o, q4->d_pf_attn_out, Q4_ATTN_QH * Q4_ATTN_HD, q4->d_pf_block_out, Q4_HIDDEN, T, 1);
+}
+
+static void run_moe_batch(Qwen4Engine *q4, const Qwen4Layer *L, int T) {
+    /* 1. Batched router across all T tokens (1 NVDEC decode!) */
+    run_bf16_batch(q4, &L->router, q4->d_pf_cur, Q4_HIDDEN, q4->d_pf_router, Q4_N_EXPERTS, T, 1);
+    float h_rl[Q4_PF_CHUNK * Q4_N_EXPERTS];
+    cudaMemcpy(h_rl, q4->d_pf_router, (size_t)T * Q4_N_EXPERTS * sizeof(float), cudaMemcpyDeviceToHost);
+
+    /* Group tokens by selected expert ID (0..255) so shared experts decode ONCE via NVDEC! */
+    int   exp_toks[Q4_N_EXPERTS][Q4_PF_CHUNK];
+    float exp_w[Q4_N_EXPERTS][Q4_PF_CHUNK];
+    int   exp_cnt[Q4_N_EXPERTS];
+    memset(exp_cnt, 0, sizeof(exp_cnt));
+
+    for (int t = 0; t < T; t++) {
+        const float *rl = h_rl + t * Q4_N_EXPERTS;
+        float mx = rl[0];
+        for (int i = 1; i < Q4_N_EXPERTS; i++) if (rl[i] > mx) mx = rl[i];
+        double sum_e = 0.0;
+        float probs[Q4_N_EXPERTS];
+        for (int i = 0; i < Q4_N_EXPERTS; i++) { probs[i] = expf(rl[i] - mx); sum_e += probs[i]; }
+        int top_idx[Q4_TOP_K]; float top_w[Q4_TOP_K]; float top_sum = 0.0f;
+        for (int k = 0; k < Q4_TOP_K; k++) {
+            int bi = -1; float bv = -1.0f;
+            for (int i = 0; i < Q4_N_EXPERTS; i++) {
+                int used = 0;
+                for (int j = 0; j < k; j++) if (top_idx[j] == i) { used = 1; break; }
+                if (!used && probs[i] > bv) { bv = probs[i]; bi = i; }
+            }
+            top_idx[k] = bi;
+            top_w[k] = (float)((double)bv / sum_e);
+            top_sum += top_w[k];
+        }
+        for (int k = 0; k < Q4_TOP_K; k++) {
+            int e = top_idx[k];
+            int idx = exp_cnt[e]++;
+            exp_toks[e][idx] = t;
+            exp_w[e][idx] = top_w[k] / top_sum;
+        }
+    }
+
+    cudaMemset(q4->d_pf_moe_accum, 0, (size_t)T * Q4_HIDDEN * sizeof(float));
+
+    /* 2a. Multi-token shared experts (cnt >= 2): batched GEMM -> 1 NVDEC decode for all m tokens! */
+    int sing_e[Q4_N_EXPERTS], sing_t[Q4_N_EXPERTS];
+    float sing_w[Q4_N_EXPERTS];
+    int n_sing = 0;
+
+    for (int e = 0; e < Q4_N_EXPERTS; e++) {
+        int m = exp_cnt[e];
+        if (m == 0) continue;
+        if (m == 1) {
+            sing_e[n_sing] = e; sing_t[n_sing] = exp_toks[e][0]; sing_w[n_sing] = exp_w[e][0];
+            n_sing++;
+            continue;
+        }
+        for (int j = 0; j < m; j++) {
+            cudaMemcpy(q4->d_pf_exp_x + (size_t)j * Q4_HIDDEN,
+                       q4->d_pf_cur + (size_t)exp_toks[e][j] * Q4_HIDDEN,
+                       Q4_HIDDEN * sizeof(float), cudaMemcpyDeviceToDevice);
+        }
+        run_exl3_batch(q4, &L->exp_gate[e], q4->d_pf_exp_x,    Q4_HIDDEN, q4->d_pf_exp_gate, Q4_MOE_FF, m, 0);
+        run_exl3_batch(q4, &L->exp_up[e],   q4->d_pf_exp_x,    Q4_HIDDEN, q4->d_pf_exp_up,   Q4_MOE_FF, m, 0);
+        k_swiglu<<<(m * Q4_MOE_FF + 255) / 256, 256>>>(q4->d_pf_exp_gate, q4->d_pf_exp_up, m * Q4_MOE_FF);
+        run_exl3_batch(q4, &L->exp_down[e], q4->d_pf_exp_gate, Q4_MOE_FF, q4->d_pf_exp_down, Q4_HIDDEN, m, 0);
+        for (int j = 0; j < m; j++) {
+            k_axpy<<<(Q4_HIDDEN + 255) / 256, 256>>>(
+                q4->d_pf_moe_accum + (size_t)exp_toks[e][j] * Q4_HIDDEN,
+                q4->d_pf_exp_down + (size_t)j * Q4_HIDDEN,
+                exp_w[e][j], Q4_HIDDEN);
+        }
+    }
+
+    /* 2b. Singleton experts (cnt == 1): fuse up to 12 experts/batch into full 4096x4096 NVENC frames! */
+    for (int off = 0; off < n_sing; off += 10) {
+        int cnt = n_sing - off;
+        if (cnt > 10) cnt = 10; /* 20 gate+up ops <= NVC_MAX_FUSED(32), 10 down ops = 61,440 MBs <= 65,536! */
+        NvCodecGemvOp gu_ops[20], dn_ops[10];
+        for (int j = 0; j < cnt; j++) {
+            int e = sing_e[off + j], t = sing_t[off + j];
+            const float *xt = q4->d_pf_cur + (size_t)t * Q4_HIDDEN;
+            gu_ops[2 * j + 0].d_trellis = L->exp_gate[e].d_trellis; gu_ops[2 * j + 0].d_suh = L->exp_gate[e].d_suh;
+            gu_ops[2 * j + 0].d_svh     = L->exp_gate[e].d_svh;     gu_ops[2 * j + 0].d_bf16 = NULL;
+            gu_ops[2 * j + 0].d_x = xt; gu_ops[2 * j + 0].d_y = q4->d_pf_exp_gate + (size_t)j * Q4_MOE_FF;
+            gu_ops[2 * j + 0].K = L->exp_gate[e].K; gu_ops[2 * j + 0].N = L->exp_gate[e].N; gu_ops[2 * j + 0].bits = L->exp_gate[e].bits; gu_ops[2 * j + 0].is_dense = 0;
+
+            gu_ops[2 * j + 1].d_trellis = L->exp_up[e].d_trellis;   gu_ops[2 * j + 1].d_suh = L->exp_up[e].d_suh;
+            gu_ops[2 * j + 1].d_svh     = L->exp_up[e].d_svh;       gu_ops[2 * j + 1].d_bf16 = NULL;
+            gu_ops[2 * j + 1].d_x = xt; gu_ops[2 * j + 1].d_y = q4->d_pf_exp_up + (size_t)j * Q4_MOE_FF;
+            gu_ops[2 * j + 1].K = L->exp_up[e].K; gu_ops[2 * j + 1].N = L->exp_up[e].N; gu_ops[2 * j + 1].bits = L->exp_up[e].bits; gu_ops[2 * j + 1].is_dense = 0;
+        }
+        nvcodec_gemv_fused(q4->nvc, gu_ops, cnt * 2);
+        k_swiglu<<<(cnt * Q4_MOE_FF + 255) / 256, 256>>>(q4->d_pf_exp_gate, q4->d_pf_exp_up, cnt * Q4_MOE_FF);
+        for (int j = 0; j < cnt; j++) {
+            int e = sing_e[off + j];
+            dn_ops[j].d_trellis = L->exp_down[e].d_trellis; dn_ops[j].d_suh = L->exp_down[e].d_suh;
+            dn_ops[j].d_svh     = L->exp_down[e].d_svh;     dn_ops[j].d_bf16 = NULL;
+            dn_ops[j].d_x = q4->d_pf_exp_gate + (size_t)j * Q4_MOE_FF;
+            dn_ops[j].d_y = q4->d_pf_exp_down + (size_t)j * Q4_HIDDEN;
+            dn_ops[j].K = L->exp_down[e].K; dn_ops[j].N = L->exp_down[e].N; dn_ops[j].bits = L->exp_down[e].bits; dn_ops[j].is_dense = 0;
+        }
+        nvcodec_gemv_fused(q4->nvc, dn_ops, cnt);
+        for (int j = 0; j < cnt; j++) {
+            k_axpy<<<(Q4_HIDDEN + 255) / 256, 256>>>(
+                q4->d_pf_moe_accum + (size_t)sing_t[off + j] * Q4_HIDDEN,
+                q4->d_pf_exp_down + (size_t)j * Q4_HIDDEN,
+                sing_w[off + j], Q4_HIDDEN);
+        }
+    }
+
+    /* 3. Batched shared expert (1 NVDEC decode for all T tokens!) + micro-res NVDEC bipred combine */
+    run_exl3_batch(q4, &L->sh_gate,   q4->d_pf_cur,     Q4_HIDDEN, q4->d_pf_sh_gate, Q4_MOE_FF, T, 1);
+    run_exl3_batch(q4, &L->sh_up,     q4->d_pf_cur,     Q4_HIDDEN, q4->d_pf_sh_up,   Q4_MOE_FF, T, 1);
+    k_swiglu<<<(T * Q4_MOE_FF + 255) / 256, 256>>>(q4->d_pf_sh_gate, q4->d_pf_sh_up, T * Q4_MOE_FF);
+    run_exl3_batch(q4, &L->sh_down,   q4->d_pf_sh_gate, Q4_MOE_FF, q4->d_pf_sh_out,  Q4_HIDDEN, T, 1);
+    run_bf16_batch(q4, &L->sh_router, q4->d_pf_cur,     Q4_HIDDEN, q4->d_pf_sh_g,    1,         T, 1);
+
+    float h_shg[Q4_PF_CHUNK];
+    cudaMemcpy(h_shg, q4->d_pf_sh_g, (size_t)T * sizeof(float), cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; t++) {
+        float wa = 1.0f;
+        float sh_g = 1.0f / (1.0f + expf(-h_shg[t]));
+        nvcodec_nvdec_weighted_combine(q4->nvc,
+                                       q4->d_pf_moe_accum + (size_t)t * Q4_HIDDEN, Q4_HIDDEN,
+                                       q4->d_pf_sh_out    + (size_t)t * Q4_HIDDEN, Q4_HIDDEN,
+                                       &wa, &sh_g, 1, Q4_HIDDEN,
+                                       q4->d_pf_block_out + (size_t)t * Q4_HIDDEN);
+    }
+}
+
+int qwen4_prefill_batch_ex(Qwen4Engine *q4, const int32_t *token_ids, int n_tokens, int start_pos,
+                           volatile int *cancel_flag,
+                           Qwen4LayerProgressCb progress_cb, void *cb_ud) {
+    if (n_tokens <= 0) return 0;
+    if (!q4->nvc_active_cfg.use_nvcodec || n_tokens == 1) {
+        int done = 0;
+        for (int i = 0; i < n_tokens; i++) {
+            if (cancel_flag && *cancel_flag) break;
+            int32_t rc = qwen4_forward_token_ex(q4, token_ids[i], start_pos + i, 0, NULL, cancel_flag, progress_cb, cb_ud);
+            if (rc == -2) break;
+            done++;
+        }
+        return done;
+    }
+
+    int total_done = 0;
+    for (int off = 0; off < n_tokens; off += Q4_PF_CHUNK) {
+        int T = n_tokens - off;
+        if (T > Q4_PF_CHUNK) T = Q4_PF_CHUNK;
+        int pos0 = start_pos + off;
+        if (pos0 + T > q4->max_seq_len) {
+            fprintf(stderr, "qwen4: prefill pos %d + %d > max_seq_len %d\n", pos0, T, q4->max_seq_len);
+            break;
+        }
+        if (cancel_flag && *cancel_flag) break;
+
+        q4_ensure_pf_scratch(q4, T);
+
+        /* Embed all T tokens into d_pf_res_hc [T, 4, 2048] */
+        float *h_emb = (float *)malloc((size_t)T * Q4_HC_DIM * sizeof(float));
+        for (int t = 0; t < T; t++) {
+            int32_t tid = token_ids[off + t];
+            if (tid < 0 || tid >= Q4_VOCAB) tid = Q4_PLE_EOS;
+            q4->token_history[pos0 + t] = tid;
+            const uint16_t *row = q4->h_embed_bf16 + (size_t)tid * Q4_HIDDEN;
+            float *dst = h_emb + (size_t)t * Q4_HC_DIM;
+            for (int d = 0; d < Q4_HIDDEN; d++) {
+                float v = st_bf16_to_f32(row[d]);
+                dst[0 * Q4_HIDDEN + d] = v;
+                dst[1 * Q4_HIDDEN + d] = v;
+                dst[2 * Q4_HIDDEN + d] = v;
+                dst[3 * Q4_HIDDEN + d] = v;
+            }
+        }
+        cudaMemcpy(q4->d_pf_res_hc, h_emb, (size_t)T * Q4_HC_DIM * sizeof(float), cudaMemcpyHostToDevice);
+        free(h_emb);
+
+        float inj_w[Q4_PF_CHUNK][Q4_HC];
+        const float h_wa[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+        for (int il = 0; il < Q4_LAYERS; il++) {
+            if (cancel_flag && *cancel_flag) return total_done;
+            if (il == Q4_PLE_LAYER) {
+                run_layer1_ple_batch(q4, pos0, T);
+            }
+
+            const Qwen4Layer *L = &q4->layers[il];
+
+            /* Attention / GDN block across all T tokens */
+            run_hc_mix_batch(q4, &L->attn_hc, T, inj_w);
+            if (L->is_full_attn) run_full_attn_batch(q4, L, pos0, T);
+            else                 run_gdn_batch(q4, L, T);
+            for (int t = 0; t < T; t++) {
+                nvcodec_nvdec_weighted_combine(q4->nvc,
+                                               q4->d_pf_res_hc + (size_t)t * Q4_HC_DIM, Q4_HIDDEN,
+                                               q4->d_pf_block_out + (size_t)t * Q4_HIDDEN, 0,
+                                               h_wa, inj_w[t], Q4_HC, Q4_HIDDEN,
+                                               q4->d_pf_res_tmp + (size_t)t * Q4_HC_DIM);
+            }
+            cudaMemcpy(q4->d_pf_res_hc, q4->d_pf_res_tmp, (size_t)T * Q4_HC_DIM * sizeof(float), cudaMemcpyDeviceToDevice);
+
+            /* MoE FFN block across all T tokens (expert-grouped!) */
+            run_hc_mix_batch(q4, &L->mlp_hc, T, inj_w);
+            run_moe_batch(q4, L, T);
+            for (int t = 0; t < T; t++) {
+                nvcodec_nvdec_weighted_combine(q4->nvc,
+                                               q4->d_pf_res_hc + (size_t)t * Q4_HC_DIM, Q4_HIDDEN,
+                                               q4->d_pf_block_out + (size_t)t * Q4_HIDDEN, 0,
+                                               h_wa, inj_w[t], Q4_HC, Q4_HIDDEN,
+                                               q4->d_pf_res_tmp + (size_t)t * Q4_HC_DIM);
+            }
+            cudaMemcpy(q4->d_pf_res_hc, q4->d_pf_res_tmp, (size_t)T * Q4_HC_DIM * sizeof(float), cudaMemcpyDeviceToDevice);
+
+            if (progress_cb) {
+                const char *st = L->is_full_attn ? "BATCH-FullAttn+MoE" : ((il == Q4_PLE_LAYER) ? "BATCH-PLE+GDN+MoE" : "BATCH-GDN+MoE");
+                progress_cb(il + 1, Q4_LAYERS, st, cb_ud);
+            }
+        }
+        cudaDeviceSynchronize();
+        total_done += T;
+    }
+    return total_done;
+}
+
+int qwen4_prefill_batch(Qwen4Engine *q4, const int32_t *token_ids, int n_tokens, int start_pos) {
+    return qwen4_prefill_batch_ex(q4, token_ids, n_tokens, start_pos, NULL, NULL, NULL);
 }
 
 void qwen4_reset_stats(Qwen4Engine *q4) { nvcodec_reset_stats(q4->nvc); }

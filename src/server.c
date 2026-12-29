@@ -496,6 +496,7 @@ static void handle_chat_sse(ServerState *S, int fd, const char *body, int openai
     int wp_m     = json_get_int(body, "wplanes_moe", S->default_cfg.weight_planes_moe);
     int ab_d     = json_get_int(body, "act_bits_dense", S->default_cfg.act_bits_dense);
     int ab_m     = json_get_int(body, "act_bits_moe", S->default_cfg.act_bits_moe);
+    int moe_wr   = json_get_int(body, "moe_wrange", S->default_cfg.moe_wrange);
     int sab_enc  = json_get_int(body, "sabotage_nvenc", 0);
     int sab_dec  = json_get_int(body, "sabotage_nvdec", 0);
     int max_tok  = json_get_int(body, "max_tokens", 32);
@@ -565,6 +566,8 @@ static void handle_chat_sse(ServerState *S, int fd, const char *body, int openai
     pcfg.weight_planes_moe   = wp_m;
     pcfg.act_bits_dense      = ab_d;
     pcfg.act_bits_moe        = ab_m;
+    pcfg.moe_wrange          = moe_wr;
+    pcfg.async_overlap       = 1;
     pcfg.sabotage_nvenc      = pref_nvc ? sab_enc : 0;
     pcfg.sabotage_nvdec      = pref_nvc ? sab_dec : 0;
     qwen4_update_nvcodec_config(S->q4, &pcfg);
@@ -572,17 +575,16 @@ static void handle_chat_sse(ServerState *S, int fd, const char *body, int openai
     if (!openai_mode) {
         char st_msg[256];
         snprintf(st_msg, sizeof(st_msg), "{\"phase\":\"prefill\",\"engine\":\"%s\",\"prompt_tokens\":%d,\"pos\":%d}",
-                 pref_nvc ? "1080p NVENC+NVDEC" : "Fast CUDA", n_toks, S->cur_pos);
+                 pref_nvc ? "4K Batched NVENC+NVDEC" : "Fast CUDA", n_toks, S->cur_pos);
         send_sse_event(fd, "status", st_msg);
     }
 
     double t_pf0 = srv_now();
-    for (int i = 0; i < n_toks - 1 && !S->cancel_flag; i++) {
-        ProgCtx pc = { S, fd, "PREFILL", i + 1, (!openai_mode && pref_nvc) };
-        int32_t rc = qwen4_forward_token_ex(S->q4, ids[i], S->cur_pos, 0, NULL,
-                                            &S->cancel_flag, on_layer_progress, &pc);
-        if (rc == -2) break;
-        S->cur_pos++;
+    if (n_toks > 1 && !S->cancel_flag) {
+        ProgCtx pc = { S, fd, "PREFILL", n_toks - 1, (!openai_mode && pref_nvc) };
+        int done_pf = qwen4_prefill_batch_ex(S->q4, ids, n_toks - 1, S->cur_pos,
+                                             &S->cancel_flag, on_layer_progress, &pc);
+        S->cur_pos += done_pf;
     }
     double t_pf1 = srv_now();
 
@@ -608,7 +610,7 @@ static void handle_chat_sse(ServerState *S, int fd, const char *body, int openai
         if (!openai_mode) {
             char st_msg[256];
             snprintf(st_msg, sizeof(st_msg), "{\"phase\":\"decode\",\"engine\":\"%s\",\"tok_idx\":%d}",
-                     dec_nvc ? "1080p NVENC+NVDEC" : "CUDA FP32", step + 1);
+                     dec_nvc ? "4K Async NVENC+NVDEC" : "CUDA FP32", step + 1);
             send_sse_event(fd, "status", st_msg);
         }
 
