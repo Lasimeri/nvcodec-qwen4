@@ -1,0 +1,8 @@
+build/
+src/web_ui.h
+models/
+*.o
+*.bin
+*.log
+*.safetensors
+*.gguf
